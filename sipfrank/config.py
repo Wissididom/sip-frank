@@ -6,7 +6,9 @@ import ipaddress
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
+from .audio import is_url
 from .routing import normalize_prefix
 
 CODECS = ("PCMA", "PCMU")
@@ -46,11 +48,15 @@ class Config:
     route_by: list[str] = field(default_factory=lambda: ["caller"])
     default_country: str | None = "49"
     codecs: list[str] = field(default_factory=lambda: ["PCMA", "PCMU"])
-    country_audio: dict[str, list[Path]] = field(default_factory=dict)
-    default_audio: list[Path] = field(default_factory=list)
+    # audio sources: absolute local paths or http(s) URLs
+    country_audio: dict[str, list[str]] = field(default_factory=dict)
+    default_audio: list[str] = field(default_factory=list)
+    refresh_interval: float = 3600.0   # re-check URL sources; 0 = only at startup
+    http_timeout: float = 15.0
+    max_download_mb: float = 20.0
     registrations: list[RegisterConfig] = field(default_factory=list)
 
-    def all_audio_files(self) -> set[Path]:
+    def all_audio_files(self) -> set[str]:
         files = set(self.default_audio)
         for paths in self.country_audio.values():
             files.update(paths)
@@ -115,11 +121,26 @@ def parse_config(data: dict, base_dir: Path) -> Config:
 
     audio_dir = base_dir / _get(audio, "directory", str, "audio")
 
-    def files(key: str, value) -> list[Path]:
+    cfg.refresh_interval = _get(audio, "refresh_interval", float, cfg.refresh_interval)
+    cfg.http_timeout = _get(audio, "http_timeout", float, cfg.http_timeout)
+    cfg.max_download_mb = _get(audio, "max_download_mb", float, cfg.max_download_mb)
+    if cfg.refresh_interval < 0 or cfg.http_timeout <= 0 or cfg.max_download_mb <= 0:
+        raise ConfigError("audio.refresh_interval must be >= 0, http_timeout and max_download_mb > 0")
+
+    def source(key: str, name: str) -> str:
+        if is_url(name):
+            if not urlparse(name).hostname:
+                raise ConfigError(f"audio {key}: invalid URL {name!r}")
+            return name
+        if "://" in name:
+            raise ConfigError(f"audio {key}: only http:// and https:// URLs are supported, got {name!r}")
+        return str((audio_dir / name).resolve())
+
+    def files(key: str, value) -> list[str]:
         names = [value] if isinstance(value, str) else value
         if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
-            raise ConfigError(f"audio {key}: expected a file name or a list of file names")
-        return [(audio_dir / n).resolve() for n in names]
+            raise ConfigError(f"audio {key}: expected a file name / URL or a list of them")
+        return [source(key, n) for n in names]
 
     if "default" in audio:
         cfg.default_audio = files("default", audio["default"])

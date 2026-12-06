@@ -8,7 +8,7 @@ import logging
 import socket
 from typing import Callable
 
-from .audio import AudioLibrary
+from .audio import RETRY_INTERVAL, AudioLibrary
 from .call import Call
 from .config import Config
 from .digest import build_authorization, parse_challenge
@@ -57,6 +57,7 @@ class Server:
         self.client_transactions: dict[str, asyncio.Future] = {}
         self.rejected: dict[str, tuple[bytes, float]] = {}
         self.registrations = [Registration(self, r) for r in config.registrations]
+        self._refresh_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
@@ -68,8 +69,19 @@ class Server:
         log.info("listening on %s:%d/udp, advertising %s:%d", self.cfg.listen, self.port, self.ip, self.port)
         for reg in self.registrations:
             reg.start()
+        lib = self.library
+        if lib.url_sources and self.cfg.refresh_interval > 0:
+            log.info("checking %d audio URL(s) for updates every %gs",
+                     len(lib.url_sources), self.cfg.refresh_interval)
+        if lib.unavailable:
+            log.warning("%d audio URL(s) unavailable, retrying every %gs: %s",
+                        len(lib.unavailable), RETRY_INTERVAL, ", ".join(lib.unavailable))
+        if lib.unavailable or (lib.url_sources and self.cfg.refresh_interval > 0):
+            self._refresh_task = asyncio.create_task(lib.maintain(self.cfg.refresh_interval))
 
     async def stop(self) -> None:
+        if self._refresh_task is not None:
+            self._refresh_task.cancel()
         tasks = [asyncio.create_task(c.shutdown()) for c in self.calls.values() if c.active]
         tasks += [asyncio.create_task(r.stop()) for r in self.registrations]
         if tasks:

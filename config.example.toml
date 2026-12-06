@@ -35,6 +35,16 @@ codecs = ["PCMA", "PCMU"]   # G.711 A-law (Europe) and µ-law
 directory = "audio"         # relative to this file
 default = "default.mp3"     # used when no prefix matches (remove to reject such calls with 404)
 
+# Every entry can be a local file name or an http:// / https:// URL, e.g.
+#   "+43" = "https://example.com/frank/at.mp3"
+# URLs are downloaded at startup and kept in memory, so calls never wait for the web server.
+# They are re-checked periodically using ETag / Last-Modified; on errors the last good copy
+# keeps playing. A URL that can't be downloaded at startup logs a warning, its callers get the
+# default audio, and the download is retried every 60 s. (Missing local files stay fatal.)
+refresh_interval = 3600     # seconds between update checks; 0 = download only at startup
+http_timeout = 15           # seconds per download
+max_download_mb = 20        # refuse larger files
+
 # Prefix -> file (or list of files, one is picked at random).
 # Longest prefix wins, so "+4930" (Berlin) would beat "+49".
 # Formats: .mp3 (and .ogg, .m4a, .flac, ... anything ffmpeg reads) need ffmpeg installed;
@@ -44,7 +54,7 @@ default = "default.mp3"     # used when no prefix matches (remove to reject such
 "+43" = "at.mp3"            # Austria
 "+41" = "ch.mp3"            # Switzerland
 # "+44" = "uk.mp3"
-# "+1"  = ["us-1.mp3", "us-2.wav"]   # formats can be mixed
+# "+1"  = ["us-1.mp3", "https://example.com/us-2.wav"]   # formats and sources can be mixed
 
 # Optional: register at a SIP provider so calls to your phone number(s) reach sip-frank.
 # Repeat the [[register]] block for several accounts / countries.

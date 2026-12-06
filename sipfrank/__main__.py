@@ -9,7 +9,7 @@ import signal
 import sys
 
 from . import __version__
-from .audio import AudioError, AudioLibrary
+from .audio import AudioError, AudioLibrary, source_name
 from .config import Config, ConfigError, load_config
 from .routing import Router
 from .server import Server
@@ -18,9 +18,10 @@ log = logging.getLogger("sipfrank")
 
 
 def build(cfg: Config) -> tuple[Router, AudioLibrary]:
-    library = AudioLibrary()
+    library = AudioLibrary(timeout=cfg.http_timeout, max_bytes=int(cfg.max_download_mb * 1024 * 1024))
     library.preload(sorted(cfg.all_audio_files()))
-    router = Router(cfg.country_audio, cfg.default_audio, cfg.route_by, cfg.default_country)
+    router = Router(cfg.country_audio, cfg.default_audio, cfg.route_by, cfg.default_country,
+                    available=library.available)
     return router, library
 
 
@@ -64,10 +65,16 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     for prefix, paths in sorted(cfg.country_audio.items()):
-        log.info("+%-6s -> %s", prefix, ", ".join(p.name for p in paths))
+        log.info("+%-6s -> %s", prefix, ", ".join(map(source_name, paths)))
     if cfg.default_audio:
-        log.info("%-7s -> %s", "default", ", ".join(p.name for p in cfg.default_audio))
+        log.info("%-7s -> %s", "default", ", ".join(map(source_name, cfg.default_audio)))
+    if cfg.default_audio and not any(map(library.available, cfg.default_audio)):
+        log.warning("the default audio is unavailable too: calls without other audio are "
+                    "rejected (404) until a download succeeds")
     if args.check:
+        if library.unavailable:
+            log.error("configuration OK, but %d audio URL(s) are unavailable", len(library.unavailable))
+            return 1
         log.info("configuration OK")
         return 0
 

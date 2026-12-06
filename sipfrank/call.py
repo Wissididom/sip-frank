@@ -9,6 +9,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from . import g711
+from .audio import source_name
 from .routing import extract_numbers
 from .rtp import RtpSession
 from .sdp import NAME_TO_PT, build_sdp, choose_codec, parse_sdp
@@ -86,12 +87,13 @@ class Call:
         called = next(iter(numbers["called"]), "?")
         selection = self.server.router.select(numbers)
         if selection is None:
-            log.info("[%s] %s -> %s: no audio mapped, rejecting", self.log_id, caller, called)
+            log.warning("[%s] %s -> %s: no audio available, rejecting", self.log_id, caller, called)
             self._final(404, "Not Found")
             return
-        clip = self.server.library.get(selection.path)
-        log.info("[%s] %s -> %s from %s:%d: %s (%s)", self.log_id, caller, called,
-                 *self.addr, selection.path.name, selection.describe())
+        clip = self.server.library.get(selection.audio)
+        log.log(logging.WARNING if selection.fallback else logging.INFO,
+                "[%s] %s -> %s from %s:%d: %s (%s)", self.log_id, caller, called,
+                 *self.addr, source_name(selection.audio), selection.describe())
 
         if inv.body:
             self.offer = parse_sdp(inv.body)

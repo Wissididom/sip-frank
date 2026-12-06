@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from sipfrank import g711
-from sipfrank.audio import AudioError, load_clip, load_pcm
+from sipfrank.audio import AudioError, AudioLibrary, load_pcm
 from sipfrank.digest import build_authorization, parse_challenge
 from sipfrank.routing import Router, extract_numbers, normalize_number
 from sipfrank.sdp import choose_codec, parse_sdp
@@ -34,12 +34,11 @@ class RoutingTest(unittest.TestCase):
             self.assertEqual(normalize_number(raw, "49"), expected, raw)
 
     def test_longest_prefix_and_fallback(self):
-        p = Path
-        router = Router({"+49": [p("de")], "4930": [p("berlin")], "0043": [p("at")]},
-                        [p("default")], ["called", "caller"], "+49")
+        router = Router({"+49": ["de"], "4930": ["berlin"], "0043": ["at"]},
+                        ["default"], ["called", "caller"], "+49")
 
         def sel(called, caller):
-            return router.select({"called": called, "caller": caller}).path.name
+            return router.select({"called": called, "caller": caller}).audio
 
         self.assertEqual(sel(["+4989123"], []), "de")
         self.assertEqual(sel(["+4930123"], []), "berlin")
@@ -48,6 +47,19 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual(sel(["frank"], ["+43664123"]), "at")       # called not numeric -> caller
         self.assertEqual(sel(["+1555123"], ["+43664123"]), "at")    # called unmatched -> caller
         self.assertEqual(sel(["+1555123"], ["anonymous"]), "default")
+
+    def test_unavailable_audio_falls_back_to_default(self):
+        down = {"at-url", "ch-url", "default-url"}
+        router = Router({"+43": ["at-url"], "+41": ["ch-url", "ch.mp3"]}, ["default-url", "default.mp3"],
+                        ["caller"], "+49", available=lambda a: a not in down)
+        sel = router.select({"caller": ["+43664123"]})
+        self.assertEqual((sel.audio, sel.prefix, sel.fallback), ("default.mp3", "43", True))
+        self.assertIn("unavailable, using default", sel.describe())
+        for _ in range(10):  # an unavailable entry in a list is skipped, no fallback
+            sel = router.select({"caller": ["+41791234"]})
+            self.assertEqual((sel.audio, sel.fallback), ("ch.mp3", False))
+        down.add("default.mp3")
+        self.assertIsNone(router.select({"caller": ["+43664123"]}))
 
     def test_extract_numbers(self):
         msg = parse_message(
@@ -175,15 +187,15 @@ class AudioTest(unittest.TestCase):
             mid = samples[4000:12000]
             crossings = sum(1 for a, b in zip(mid, mid[1:]) if (a < 0) != (b < 0))
             self.assertAlmostEqual(crossings, 880, delta=10)
-            self.assertAlmostEqual(load_clip(path).duration, 2.0, delta=0.05)
+            self.assertAlmostEqual(AudioLibrary().load(str(path)).duration, 2.0, delta=0.05)
 
     def test_mp3_without_ffmpeg_gives_clear_error(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "x.mp3"
             path.write_bytes(b"\xff\xfb" + bytes(500))
             with mock.patch("sipfrank.audio.shutil.which", return_value=None), \
-                    self.assertRaisesRegex(AudioError, r"\.mp3 files needs ffmpeg"):
-                load_clip(path)
+                    self.assertRaisesRegex(AudioError, r"needs ffmpeg"):
+                AudioLibrary().load(str(path))
 
 
 if __name__ == "__main__":

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import random
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 
 from .sipmsg import SipMessage, SipParseError, parse_name_addr, parse_uri
 
@@ -72,20 +72,24 @@ def extract_numbers(invite: SipMessage) -> dict[str, list[str]]:
 
 @dataclass
 class Selection:
-    path: Path
+    audio: str                  # local path or URL
     source: str | None = None   # "called" / "caller" / None for the default
     number: str | None = None
     prefix: str | None = None
+    fallback: bool = False      # prefix matched, but none of its audio is available
 
     def describe(self) -> str:
         if self.prefix is None:
             return "no prefix matched, using default"
-        return f"{self.source} number +{self.number} matched +{self.prefix}"
+        text = f"{self.source} number +{self.number} matched +{self.prefix}"
+        return text + ", but its audio is unavailable, using default" if self.fallback else text
 
 
 class Router:
-    def __init__(self, country_audio: dict[str, list[Path]], default_audio: list[Path],
-                 route_by: list[str], default_country: str | None):
+    def __init__(self, country_audio: dict[str, list[str]], default_audio: list[str],
+                 route_by: list[str], default_country: str | None,
+                 available: Callable[[str], bool] = lambda source: True):
+        self.available = available
         self.country_audio = {normalize_prefix(k): v for k, v in country_audio.items()}
         self.default_audio = default_audio
         self.route_by = route_by
@@ -105,9 +109,16 @@ class Router:
                 if number is None:
                     continue
                 prefix = self.match(number)
-                if prefix is not None:
-                    return Selection(random.choice(self.country_audio[prefix]), source, number, prefix)
-                break  # first valid number of this source decides; try next source
-        if self.default_audio:
-            return Selection(random.choice(self.default_audio))
-        return None
+                if prefix is None:
+                    break  # first valid number of this source decides; try next source
+                choices = [a for a in self.country_audio[prefix] if self.available(a)]
+                if choices:
+                    return Selection(random.choice(choices), source, number, prefix)
+                default = self._default()
+                return Selection(default, source, number, prefix, fallback=True) if default else None
+        default = self._default()
+        return Selection(default) if default else None
+
+    def _default(self) -> str | None:
+        choices = [a for a in self.default_audio if self.available(a)]
+        return random.choice(choices) if choices else None

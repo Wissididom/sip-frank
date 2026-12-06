@@ -1,40 +1,62 @@
-"""Load audio files (WAV natively, MP3 & co. via ffmpeg) and pre-encode them to G.711."""
+"""Load audio (local files or http(s) URLs; WAV natively, MP3 & co. via ffmpeg) and
+pre-encode it to G.711."""
 
 from __future__ import annotations
 
+import asyncio
+import io
 import logging
 import shutil
 import subprocess
 import sys
+import tempfile
+import urllib.error
+import urllib.request
 import wave
 from array import array
 from dataclasses import dataclass
 from itertools import accumulate
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlparse
 
-from . import g711
+from . import __version__, g711
 
 log = logging.getLogger("sipfrank")
 
 RATE = 8000
+DEFAULT_TIMEOUT = 15.0
+DEFAULT_MAX_BYTES = 20 * 1024 * 1024
+RETRY_INTERVAL = 60.0  # seconds between download attempts for unavailable URLs
 
 
 class AudioError(Exception):
     pass
 
 
+def is_url(source: str) -> bool:
+    return source.lower().startswith(("http://", "https://"))
+
+
+def source_name(source: str) -> str:
+    """Short name for logs: the file name for local files, the full URL otherwise."""
+    return source if is_url(source) else Path(source).name
+
+
 @dataclass
 class Clip:
-    path: Path
+    source: str
     duration: float
     payloads: dict[str, bytes]
+    etag: str | None = None
+    last_modified: str | None = None
 
     def payload(self, codec: str) -> bytes:
         return self.payloads[codec]
 
 
-def _read_wav(path: Path) -> tuple[array, int]:
-    with wave.open(str(path), "rb") as w:
+# ---------------------------------------------------------------------- decoding
+def _read_wav(fileobj, label: str) -> tuple[array, int]:
+    with wave.open(fileobj, "rb") as w:
         channels, width, rate = w.getnchannels(), w.getsampwidth(), w.getframerate()
         raw = w.readframes(w.getnframes())
 
@@ -55,7 +77,7 @@ def _read_wav(path: Path) -> tuple[array, int]:
             wide.byteswap()
         samples = array("h", (v >> 16 for v in wide))
     else:
-        raise AudioError(f"{path}: unsupported sample width {width}")
+        raise AudioError(f"{label}: unsupported sample width {width}")
 
     if channels > 1:
         samples = array("h", (sum(samples[i:i + channels]) // channels
@@ -63,18 +85,17 @@ def _read_wav(path: Path) -> tuple[array, int]:
     return samples, rate
 
 
-def _read_ffmpeg(path: Path) -> array:
+def _read_ffmpeg(path: Path, label: str) -> array:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
-        kind = f"{path.suffix} files" if path.suffix.lower() != ".wav" else "this WAV file (not PCM)"
-        raise AudioError(f"{path}: decoding {kind} needs ffmpeg; install it "
-                         f"(e.g. apt install ffmpeg / pacman -S ffmpeg) or convert to a PCM .wav")
+        raise AudioError(f"{label}: decoding this format needs ffmpeg; install it "
+                         f"(e.g. apt install ffmpeg / pacman -S ffmpeg) or use a PCM .wav")
     proc = subprocess.run(
         [ffmpeg, "-nostdin", "-v", "error", "-i", str(path), "-f", "s16le",
          "-acodec", "pcm_s16le", "-ac", "1", "-ar", str(RATE), "-"],
         capture_output=True, check=False)
     if proc.returncode != 0:
-        raise AudioError(f"{path}: ffmpeg failed: {proc.stderr.decode(errors='replace').strip()}")
+        raise AudioError(f"{label}: ffmpeg failed: {proc.stderr.decode(errors='replace').strip()}")
     samples = array("h")
     samples.frombytes(proc.stdout[: len(proc.stdout) // 2 * 2])
     if sys.byteorder == "big":
@@ -103,45 +124,193 @@ def _resample(samples: array, src_rate: int) -> array:
     return out
 
 
-def load_pcm(path: Path) -> array:
+def _is_wav(head: bytes) -> bool:
+    return head[:4] == b"RIFF" and head[8:12] == b"WAVE"
+
+
+def load_pcm(path: Path, label: str | None = None) -> array:
     """Return 8 kHz mono signed 16-bit samples for any supported file."""
-    if path.suffix.lower() == ".wav":
+    label = label or str(path)
+    with open(path, "rb") as fh:
+        head = fh.read(12)
+    if not _is_wav(head):
+        return _read_ffmpeg(path, label)
+    try:
+        with open(path, "rb") as fh:
+            samples, rate = _read_wav(fh, label)
+    except (wave.Error, EOFError) as exc:
+        log.debug("%s: wave module could not read it (%s), trying ffmpeg", label, exc)
+        return _read_ffmpeg(path, label)
+    if rate == RATE:
+        return samples
+    if shutil.which("ffmpeg"):
+        return _read_ffmpeg(path, label)
+    log.warning("%s is %d Hz; resampling in Python (convert it to 8 kHz with "
+                "scripts/convert-audio.sh for better quality)", label, rate)
+    return _resample(samples, rate)
+
+
+def _decode_bytes(data: bytes, source: str) -> array:
+    if _is_wav(data):
         try:
-            samples, rate = _read_wav(path)
-        except (wave.Error, EOFError) as exc:
-            log.debug("%s: wave module could not read it (%s), trying ffmpeg", path, exc)
-            return _read_ffmpeg(path)
-        if rate == RATE:
-            return samples
-        if shutil.which("ffmpeg"):
-            return _read_ffmpeg(path)
-        log.warning("%s is %d Hz; resampling in Python (convert it to 8 kHz with "
-                    "scripts/convert-audio.sh for better quality)", path, rate)
-        return _resample(samples, rate)
-    return _read_ffmpeg(path)
+            samples, rate = _read_wav(io.BytesIO(data), source)
+            if rate == RATE:
+                return samples
+        except (wave.Error, EOFError):
+            pass
+    # ffmpeg needs a seekable input for some containers (e.g. m4a), so use a temp file
+    suffix = ".wav" if _is_wav(data) else PurePosixPath(urlparse(source).path).suffix
+    with tempfile.TemporaryDirectory(prefix="sip-frank-") as tmp:
+        path = Path(tmp) / f"download{suffix[:10]}"
+        path.write_bytes(data)
+        return load_pcm(path, label=source)
 
 
-def load_clip(path: Path) -> Clip:
-    if not path.is_file():
-        raise AudioError(f"audio file not found: {path}")
-    samples = load_pcm(path)
+def _make_clip(source: str, samples: array, **meta) -> Clip:
     if not samples:
-        raise AudioError(f"{path}: contains no audio")
-    return Clip(path=path, duration=len(samples) / RATE,
-                payloads={codec: g711.encode(samples, codec) for codec in ("PCMA", "PCMU")})
+        raise AudioError(f"{source}: contains no audio")
+    return Clip(source=source, duration=len(samples) / RATE,
+                payloads={codec: g711.encode(samples, codec) for codec in ("PCMA", "PCMU")}, **meta)
 
 
+# ---------------------------------------------------------------------- downloading
+@dataclass
+class Download:
+    data: bytes
+    etag: str | None
+    last_modified: str | None
+
+
+def fetch(url: str, *, etag: str | None = None, last_modified: str | None = None,
+          timeout: float = DEFAULT_TIMEOUT, max_bytes: int = DEFAULT_MAX_BYTES) -> Download | None:
+    """GET url; returns None when the server answers 304 Not Modified."""
+    req = urllib.request.Request(url, headers={"User-Agent": f"sip-frank/{__version__}"})
+    if etag:
+        req.add_header("If-None-Match", etag)
+    if last_modified:
+        req.add_header("If-Modified-Since", last_modified)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            length = resp.headers.get("Content-Length", "")
+            if length.isdigit() and int(length) > max_bytes:
+                raise AudioError(f"{url}: file too large ({int(length)} bytes, limit {max_bytes})")
+            data = resp.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise AudioError(f"{url}: file too large (limit {max_bytes} bytes)")
+            return Download(data, resp.headers.get("ETag"), resp.headers.get("Last-Modified"))
+    except urllib.error.HTTPError as exc:
+        exc.close()  # HTTPError carries the open response
+        if exc.code == 304:
+            return None
+        raise AudioError(f"{url}: HTTP {exc.code} {exc.reason}") from None
+    except urllib.error.URLError as exc:
+        raise AudioError(f"{url}: {exc.reason}") from None
+    except (TimeoutError, OSError) as exc:
+        raise AudioError(f"{url}: {exc}") from None
+
+
+# ---------------------------------------------------------------------- library
 class AudioLibrary:
-    def __init__(self) -> None:
-        self._clips: dict[Path, Clip] = {}
+    """Decoded clips, keyed by source (absolute file path or URL)."""
 
-    def get(self, path: Path) -> Clip:
-        clip = self._clips.get(path)
+    def __init__(self, *, timeout: float = DEFAULT_TIMEOUT, max_bytes: int = DEFAULT_MAX_BYTES):
+        self.timeout = timeout
+        self.max_bytes = max_bytes
+        self._clips: dict[str, Clip] = {}
+        self.unavailable: dict[str, str] = {}  # URL -> last error; retried in the background
+
+    def available(self, source: str) -> bool:
+        return source in self._clips
+
+    def load(self, source: str) -> Clip:
+        if is_url(source):
+            dl = fetch(source, timeout=self.timeout, max_bytes=self.max_bytes)
+            return _make_clip(source, _decode_bytes(dl.data, source),
+                              etag=dl.etag, last_modified=dl.last_modified)
+        path = Path(source)
+        if not path.is_file():
+            raise AudioError(f"audio file not found: {path}")
+        return _make_clip(source, load_pcm(path))
+
+    def get(self, source: str) -> Clip:
+        clip = self._clips.get(source)
         if clip is None:
-            clip = self._clips[path] = load_clip(path)
+            clip = self._clips[source] = self.load(source)
         return clip
 
-    def preload(self, paths) -> None:
-        for path in paths:
-            clip = self.get(path)
-            log.debug("loaded %s (%.1fs)", path, clip.duration)
+    def preload(self, sources) -> None:
+        """Load everything. Missing local files are fatal; unreachable URLs only warn."""
+        for source in sources:
+            try:
+                clip = self.get(source)
+            except AudioError as exc:
+                if not is_url(source):
+                    raise
+                self.unavailable[source] = str(exc)
+                log.warning("%s -- calls for it get the default audio until the download succeeds", exc)
+                continue
+            log.debug("loaded %s (%.1fs)", source, clip.duration)
+
+    @property
+    def url_sources(self) -> list[str]:
+        """Successfully downloaded URLs (the ones that can be checked for updates)."""
+        return [s for s in self._clips if is_url(s)]
+
+    async def retry_unavailable(self) -> int:
+        """Try to download URLs that failed so far. Returns how many succeeded."""
+        recovered = 0
+        for source in list(self.unavailable):
+            try:
+                clip = await asyncio.to_thread(self.load, source)
+            except AudioError as exc:
+                if str(exc) != self.unavailable[source]:
+                    log.warning("still unavailable: %s", exc)
+                self.unavailable[source] = str(exc)
+                continue
+            self._clips[source] = clip
+            del self.unavailable[source]
+            recovered += 1
+            log.info("downloaded %s (%.1fs), using it from now on", source, clip.duration)
+        return recovered
+
+    def _check_for_update(self, source: str) -> Clip | None:
+        old = self._clips[source]
+        dl = fetch(source, etag=old.etag, last_modified=old.last_modified,
+                   timeout=self.timeout, max_bytes=self.max_bytes)
+        if dl is None:
+            return None
+        new = _make_clip(source, _decode_bytes(dl.data, source),
+                         etag=dl.etag, last_modified=dl.last_modified)
+        if new.payloads == old.payloads:  # server without ETag/Last-Modified support
+            old.etag, old.last_modified = new.etag, new.last_modified
+            return None
+        return new
+
+    async def refresh(self) -> int:
+        """Re-download changed URL sources. Keeps the old clip on errors. Returns #updated."""
+        updated = 0
+        for source in self.url_sources:
+            try:
+                new = await asyncio.to_thread(self._check_for_update, source)
+            except AudioError as exc:
+                log.warning("refresh failed, keeping previous version: %s", exc)
+                continue
+            if new is not None:
+                self._clips[source] = new
+                updated += 1
+                log.info("updated %s (%.1fs)", source, new.duration)
+        return updated
+
+    async def maintain(self, refresh_interval: float, retry_interval: float = RETRY_INTERVAL) -> None:
+        """Background task: retry unavailable URLs often, check the others for updates."""
+        loop = asyncio.get_running_loop()
+        inf = float("inf")
+        next_refresh = loop.time() + refresh_interval if refresh_interval > 0 else inf
+        while self.unavailable or (next_refresh < inf and self.url_sources):
+            wake = min(next_refresh, loop.time() + retry_interval if self.unavailable else inf)
+            await asyncio.sleep(max(0.0, wake - loop.time()))
+            if self.unavailable:
+                await self.retry_unavailable()
+            if loop.time() >= next_refresh:
+                await self.refresh()
+                next_refresh = loop.time() + refresh_interval

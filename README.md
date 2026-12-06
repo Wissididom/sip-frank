@@ -13,6 +13,7 @@ the German message, `+43` the Austrian one, `+41` the Swiss one, and everyone el
 - Optional registration (with digest auth) at a SIP provider, so real phone numbers reach it
 - NAT-friendly: configurable public IP, `rport`, symmetric RTP, keep-alives
 - Longest-prefix routing (`+4930` can override `+49`), several files per prefix picked at random
+- Audio from local files or **http(s) URLs**, re-checked periodically for updates
 
 ## Quick start
 
@@ -42,6 +43,34 @@ scripts/convert-audio.sh frank-de.m4a audio/de.wav   # 8 kHz mono WAV, ~16 KB pe
   so the format has no effect on call handling. `--check` verifies that all files decode.
 - The phone line is 8 kHz G.711 anyway, so a 32 kbit/s 8 kHz MP3 loses nothing audible.
   MP3 adds about 70 ms of silence at the start (encoder delay), which you won't notice on a call.
+
+### Audio from a URL
+
+Any entry can be an `http://` or `https://` URL instead of a file name:
+
+```toml
+[audio]
+default = "default.mp3"
+refresh_interval = 3600     # check URLs for updates every hour (0 = only at startup)
+
+[audio.countries]
+"+49" = "de.mp3"
+"+43" = "https://example.com/frank/at.mp3"
+```
+
+- URLs are **downloaded at startup** and kept in memory like local files, so a call never waits
+  for (or fails because of) the web server.
+- If a URL **can't be downloaded at startup**, sip-frank logs a warning and starts anyway.
+  Callers for that prefix get the `default` audio, with a warning in each call's log line, and
+  the download is retried every 60 s until it works. If the default itself is unavailable,
+  those calls are rejected with `404`. Missing *local* files are still a startup error (likely
+  a typo). `--check` exits with status 1 when a URL is unavailable.
+- Every `refresh_interval` seconds each URL is fetched again with `If-None-Match` /
+  `If-Modified-Since`, so an unchanged file costs a `304`. A new upload is used for the next call
+  without a restart. If a refresh fails, the last good copy keeps playing and a warning is logged.
+- Format detection goes by content, not file name, so URLs like `…/download?id=7` work.
+- `http_timeout` (default 15 s) and `max_download_mb` (default 20) protect against slow or huge
+  responses.
 
 ## How the audio file is chosen
 
@@ -113,7 +142,8 @@ python3 -m unittest discover -s tests -t . -v
 
 The end-to-end tests run a fake phone against the server over real UDP sockets on localhost.
 They cover routing, the RTP stream, CANCEL, the caller hanging up, late offers, codec
-negotiation, the IP allow-list and registration with digest auth.
+negotiation, the IP allow-list, registration with digest auth and audio served from a local
+HTTP server (download, ETag refresh, outages).
 
 ### Layout
 
@@ -124,7 +154,7 @@ negotiation, the IP allow-list and registration with digest auth.
 | `sipfrank/routing.py` | number normalisation and prefix → file mapping        |
 | `sipfrank/register.py`| registration at a provider                            |
 | `sipfrank/rtp.py`     | real-time RTP sender with symmetric-RTP latching      |
-| `sipfrank/audio.py`, `g711.py` | file loading, resampling, A-law/µ-law encoding |
+| `sipfrank/audio.py`, `g711.py` | file/URL loading, refresh, resampling, A-law/µ-law encoding |
 | `sipfrank/sipmsg.py`, `sdp.py`, `digest.py` | protocol helpers                |
 
 Limitations: UDP and IPv4 only, G.711 only (which every SIP provider supports), and no TLS/SRTP.
