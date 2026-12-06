@@ -1,4 +1,4 @@
-FROM python:3.13-slim
+FROM python:3.15-slim
 
 # ffmpeg decodes the mp3 files (only needed for non-WAV audio)
 RUN apt-get update \
