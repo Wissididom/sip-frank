@@ -14,6 +14,7 @@ the German message, `+43` the Austrian one, `+41` the Swiss one, and everyone el
 - NAT-friendly: configurable public IP, `rport`, symmetric RTP, keep-alives
 - Longest-prefix routing (`+4930` can override `+49`), several files per prefix picked at random
 - Audio from local files or **http(s) URLs**, re-checked periodically for updates
+- Optional **call forwarding** per country (bridged through your provider, or as a SIP redirect)
 
 ## Quick start
 
@@ -106,6 +107,44 @@ callers hear the Austrian message, `+41` callers the Swiss one. With one number 
 frankgehtran.de), use `route_by = ["called"]` instead, or `["called", "caller"]` to fall back
 to the caller's country when the dialled number matches no prefix.
 
+## Forwarding calls instead of playing audio
+
+Callers from some countries can be put through to another number instead, for example the
+original Frank:
+
+```toml
+[forward]
+mode = "bridge"
+ring_timeout = 45
+max_duration = 3600
+
+[forward.countries]
+"+49" = "+4952116391643"   # frankgehtran.de
+"+43" = "+4312341668"      # frankgehtran.at
+```
+
+- **Matching:** the same prefixes and `route_by` as the audio apply. If a forward and an audio
+  prefix both match, the longer one wins, and forward wins a tie. Other countries keep getting
+  their audio.
+- **If the forward fails** (busy, rejected, no answer within `ring_timeout`, unreachable), the
+  caller hears the audio for that prefix instead (or `default`), and a warning is logged.
+- **`mode = "bridge"`** (default): sip-frank calls the target through your provider (the first
+  `[[register]]` account, `forward.account = N`, or an IP-authenticated `forward.gateway`) and
+  relays the audio between both calls. Ringing and early media (ringback tones, announcements)
+  reach the caller. If either side hangs up, the other one is hung up too. **The outgoing call
+  is billed to your account**, so `max_duration` caps how long a forwarded call can last.
+- **`mode = "redirect"`**: sip-frank answers `302 Moved Temporarily` and leaves dialling to your
+  provider. That costs you nothing, but many providers don't follow redirects from your side,
+  and the call then fails.
+- **`caller_id`**: `"account"` (default) shows your own number to the target. `"original"`
+  tries to show the caller's number via `From`/`P-Preferred-Identity`, but most providers only
+  allow that with "CLIP no screening" and replace it otherwise.
+- Numbers are dialled in international format (`+43…`). A `sip:` URI as target is called
+  directly instead of through the provider.
+- **Limitations:** bridging needs the caller's SDP offer (which every provider sends) and a
+  codec both sides support: PCMA or PCMU, which every provider supports. Audio is relayed
+  unchanged, with no transcoding.
+
 ## Connecting real phone numbers
 
 Get a phone number (DID) from a SIP provider in each country, then either:
@@ -142,15 +181,17 @@ python3 -m unittest discover -s tests -t . -v
 
 The end-to-end tests run a fake phone against the server over real UDP sockets on localhost.
 They cover routing, the RTP stream, CANCEL, the caller hanging up, late offers, codec
-negotiation, the IP allow-list, registration with digest auth and audio served from a local
-HTTP server (download, ETag refresh, outages).
+negotiation, the IP allow-list, registration with digest auth, audio served from a local
+HTTP server (download, ETag refresh, outages) and forwarding through a fake provider
+(bridged media, ringing/early media, busy/timeout fallback, CANCEL, proxy auth, redirect).
 
 ### Layout
 
 | file                  | purpose                                               |
 |-----------------------|-------------------------------------------------------|
 | `sipfrank/server.py`  | UDP transport, transactions, request dispatch         |
-| `sipfrank/call.py`    | one call: answer → play → BYE                         |
+| `sipfrank/call.py`    | one call: answer → play → BYE, or forward / redirect  |
+| `sipfrank/forward.py` | outgoing call leg used to bridge forwarded calls      |
 | `sipfrank/routing.py` | number normalisation and prefix → file mapping        |
 | `sipfrank/register.py`| registration at a provider                            |
 | `sipfrank/rtp.py`     | real-time RTP sender with symmetric-RTP latching      |

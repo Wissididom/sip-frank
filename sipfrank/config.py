@@ -9,9 +9,11 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .audio import is_url
-from .routing import normalize_prefix
+from .routing import normalize_number, normalize_prefix
 
 CODECS = ("PCMA", "PCMU")
+FORWARD_MODES = ("bridge", "redirect")
+CALLER_ID_MODES = ("account", "original")
 ROUTE_SOURCES = ("called", "caller")
 
 
@@ -29,6 +31,19 @@ class RegisterConfig:
     proxy: str | None = None
     expires: int = 300
     contact_user: str | None = None
+
+
+@dataclass
+class ForwardConfig:
+    # prefix -> target: "+4952116391643" (dialled through the provider) or a full "sip:" URI
+    countries: dict[str, str] = field(default_factory=dict)
+    mode: str = "bridge"            # "bridge" = call the target and connect; "redirect" = 302
+    account: int | None = None      # 1-based index of the [[register]] block to dial out with
+    gateway: str | None = None      # host[:port] to send forwarded calls to (instead of an account)
+    domain: str | None = None       # domain for the target URI (default: account domain / gateway host)
+    caller_id: str = "account"      # "account" = your number, "original" = try to show the caller's
+    ring_timeout: float = 45.0      # give up (and play the audio instead) after this many seconds
+    max_duration: float = 3600.0    # hang up forwarded calls after this many seconds (cost limit)
 
 
 @dataclass
@@ -55,6 +70,7 @@ class Config:
     http_timeout: float = 15.0
     max_download_mb: float = 20.0
     registrations: list[RegisterConfig] = field(default_factory=list)
+    forward: ForwardConfig = field(default_factory=ForwardConfig)
 
     def all_audio_files(self) -> set[str]:
         files = set(self.default_audio)
@@ -164,4 +180,47 @@ def parse_config(data: dict, base_dir: Path) -> Config:
             auth_username=reg.get("auth_username") or None, domain=reg.get("domain") or None,
             proxy=reg.get("proxy") or None, expires=int(reg.get("expires", 300)),
             contact_user=reg.get("contact_user") or None))
+    cfg.forward = _parse_forward(data.get("forward", {}), cfg)
     return cfg
+
+
+def _parse_forward(section: dict, cfg: Config) -> ForwardConfig:
+    fwd = ForwardConfig()
+    fwd.mode = _get(section, "mode", str, fwd.mode)
+    if fwd.mode not in FORWARD_MODES:
+        raise ConfigError(f"forward.mode must be one of {FORWARD_MODES}, got {fwd.mode!r}")
+    fwd.caller_id = _get(section, "caller_id", str, fwd.caller_id)
+    if fwd.caller_id not in CALLER_ID_MODES:
+        raise ConfigError(f"forward.caller_id must be one of {CALLER_ID_MODES}, got {fwd.caller_id!r}")
+    fwd.account = _get(section, "account", int, None)
+    fwd.gateway = _get(section, "gateway", str, None) or None
+    fwd.domain = _get(section, "domain", str, None) or None
+    fwd.ring_timeout = _get(section, "ring_timeout", float, fwd.ring_timeout)
+    fwd.max_duration = _get(section, "max_duration", float, fwd.max_duration)
+    if fwd.ring_timeout <= 0 or fwd.max_duration <= 0:
+        raise ConfigError("forward.ring_timeout and forward.max_duration must be > 0")
+
+    for key, value in section.get("countries", {}).items():
+        prefix = normalize_prefix(key)
+        if not prefix.isdigit():
+            raise ConfigError(f"forward.countries: invalid prefix {key!r}")
+        if not isinstance(value, str):
+            raise ConfigError(f"forward.countries.{key}: expected a phone number or sip: URI")
+        if value.lower().startswith(("sip:", "sips:")):
+            target = value
+        else:
+            number = normalize_number(value, cfg.default_country)
+            if number is None:
+                raise ConfigError(f"forward.countries.{key}: invalid phone number {value!r}")
+            target = "+" + number
+        fwd.countries[prefix] = target
+
+    if fwd.account is not None and not 1 <= fwd.account <= len(cfg.registrations):
+        raise ConfigError(f"forward.account = {fwd.account}, but there are "
+                          f"{len(cfg.registrations)} [[register]] block(s)")
+    if fwd.mode == "bridge" and fwd.countries and fwd.gateway is None and not cfg.registrations:
+        needs_route = [t for t in fwd.countries.values() if not t.lower().startswith(("sip:", "sips:"))]
+        if needs_route:
+            raise ConfigError("forwarding to phone numbers needs a [[register]] account or "
+                              "forward.gateway to dial out through")
+    return fwd

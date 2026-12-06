@@ -56,6 +56,31 @@ max_download_mb = 20        # refuse larger files
 # "+44" = "uk.mp3"
 # "+1"  = ["us-1.mp3", "https://example.com/us-2.wav"]   # formats and sources can be mixed
 
+# Optional: forward callers from some countries to another number instead of playing audio.
+# Uses the same prefixes and route_by as the audio. If both match, the longer prefix wins
+# (forward wins a tie). If the forward fails (busy, no answer within ring_timeout, error),
+# the caller hears the audio that prefix would have played instead.
+[forward]
+# "bridge":   sip-frank calls the target through your provider and connects both calls.
+#             Works with any provider that allows outgoing calls, but YOU PAY for the
+#             outgoing call (e.g. an international call from your German account to +43).
+# "redirect": answer "302 Moved" and let your provider dial the target. Free, but many
+#             providers ignore redirects from your side and the call simply fails.
+mode = "bridge"
+ring_timeout = 45           # seconds to let the target ring before falling back to the audio
+max_duration = 3600         # hang up forwarded calls after this long (limits your costs)
+# Number shown to the target: "account" = your own number (works everywhere),
+# "original" = the caller's number (most providers only allow this with "CLIP no screening").
+caller_id = "account"
+# Calls go out through the first [[register]] account; or pick one / use a trunk instead:
+# account = 2               # the 2nd [[register]] block
+# gateway = "sip.example.com:5060"   # IP-authenticated SIP trunk (no registration)
+
+[forward.countries]
+# "+49" = "+4952116391643"  # frankgehtran.de
+# "+43" = "+4312341668"     # frankgehtran.at
+# "+41" = "sip:frank@example.ch"     # a SIP URI is called directly, not via the provider
+
 # Optional: register at a SIP provider so calls to your phone number(s) reach sip-frank.
 # Repeat the [[register]] block for several accounts / countries.
 # [[register]]

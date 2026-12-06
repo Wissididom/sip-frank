@@ -21,6 +21,7 @@ class RtpSession(asyncio.DatagramProtocol):
         self.symmetric = symmetric
         self.latched = False
         self.closed = False
+        self.on_packet = None  # callback(bytes) for every received RTP packet (bridging)
 
     @classmethod
     async def open(cls, host: str, port_min: int, port_max: int, symmetric: bool) -> RtpSession | None:
@@ -49,6 +50,12 @@ class RtpSession(asyncio.DatagramProtocol):
             if addr != self.remote:
                 log.debug("RTP latched to %s:%d (SDP said %s)", *addr, self.remote)
                 self.remote = addr
+        if self.on_packet is not None and len(data) >= 12:
+            self.on_packet(data)
+
+    def send(self, data: bytes) -> None:
+        if not self.closed and self.remote is not None and self.transport is not None:
+            self.transport.sendto(data, self.remote)
 
     def error_received(self, exc) -> None:
         log.debug("RTP socket error: %s", exc)

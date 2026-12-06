@@ -72,11 +72,12 @@ def extract_numbers(invite: SipMessage) -> dict[str, list[str]]:
 
 @dataclass
 class Selection:
-    audio: str                  # local path or URL
+    audio: str | None           # local path or URL (when forwarding: the fallback audio)
     source: str | None = None   # "called" / "caller" / None for the default
     number: str | None = None
     prefix: str | None = None
     fallback: bool = False      # prefix matched, but none of its audio is available
+    forward: str | None = None  # forward the call to this number / sip: URI instead
 
     def describe(self) -> str:
         if self.prefix is None:
@@ -88,17 +89,20 @@ class Selection:
 class Router:
     def __init__(self, country_audio: dict[str, list[str]], default_audio: list[str],
                  route_by: list[str], default_country: str | None,
-                 available: Callable[[str], bool] = lambda source: True):
+                 available: Callable[[str], bool] = lambda source: True,
+                 country_forward: dict[str, str] | None = None):
         self.available = available
+        self.country_forward = {normalize_prefix(k): v for k, v in (country_forward or {}).items()}
         self.country_audio = {normalize_prefix(k): v for k, v in country_audio.items()}
         self.default_audio = default_audio
         self.route_by = route_by
         self.default_country = normalize_prefix(default_country) if default_country else None
-        self._max_len = max((len(k) for k in self.country_audio), default=0)
 
-    def match(self, number: str) -> str | None:
-        for length in range(min(len(number), self._max_len), 0, -1):
-            if number[:length] in self.country_audio:
+    def match(self, number: str, table: dict | None = None) -> str | None:
+        """Longest prefix of number found in table (default: the audio table)."""
+        table = self.country_audio if table is None else table
+        for length in range(len(number), 0, -1):
+            if number[:length] in table:
                 return number[:length]
         return None
 
@@ -109,6 +113,14 @@ class Router:
                 if number is None:
                     continue
                 prefix = self.match(number)
+                fwd_prefix = self.match(number, self.country_forward)
+                if fwd_prefix is not None and (prefix is None or len(fwd_prefix) >= len(prefix)):
+                    # forwarding wins over audio for the same (or a longer) prefix; the
+                    # audio is only played if the forward fails
+                    choices = [a for a in self.country_audio.get(prefix, []) if self.available(a)]
+                    audio = random.choice(choices) if choices else self._default()
+                    return Selection(audio, source, number, fwd_prefix,
+                                     forward=self.country_forward[fwd_prefix])
                 if prefix is None:
                     break  # first valid number of this source decides; try next source
                 choices = [a for a in self.country_audio[prefix] if self.available(a)]

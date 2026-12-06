@@ -10,12 +10,13 @@ from typing import Callable
 
 from .audio import RETRY_INTERVAL, AudioLibrary
 from .call import Call
+from .forward import OutboundCall
 from .config import Config
 from .digest import build_authorization, parse_challenge
-from .register import Registration
+from .register import Registration, split_hostport
 from .routing import Router
 from .sipmsg import (ALLOW, T1, T2, TIMER_B, SipMessage, SipParseError, new_branch, new_tag,
-                     parse_message, set_via_received, via_branch)
+                     parse_message, parse_uri, set_via_received, via_branch)
 
 log = logging.getLogger("sipfrank")
 trace_log = logging.getLogger("sipfrank.trace")
@@ -55,6 +56,7 @@ class Server:
         self.port = config.port
         self.calls: dict[str, Call] = {}
         self.client_transactions: dict[str, asyncio.Future] = {}
+        self.invite_clients: dict[str, OutboundCall] = {}   # our INVITEs (forwarding), by branch
         self.rejected: dict[str, tuple[bytes, float]] = {}
         self.registrations = [Registration(self, r) for r in config.registrations]
         self._refresh_task: asyncio.Task | None = None
@@ -195,6 +197,56 @@ class Server:
             auth = ("Authorization" if resp.status == 401 else "Proxy-Authorization", value)
         return None
 
+    async def retransmit(self, data: bytes, addr, until: asyncio.Event) -> None:
+        """Resend a final INVITE response until it is ACKed (RFC 3261 timer G/H)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + TIMER_B
+        interval = T1
+        while not until.is_set():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            try:
+                await asyncio.wait_for(until.wait(), min(interval, remaining))
+                return
+            except TimeoutError:
+                pass
+            if loop.time() < deadline:
+                self.send_bytes(data, addr)
+            interval = min(interval * 2, T2)
+
+    async def dial_out_route(self, target: str) -> tuple[str, tuple[str, int], tuple[str, str] | None, str]:
+        """Where to send a forwarded call: (request URI, address, credentials, From URI).
+
+        Phone numbers go through forward.gateway or the [[register]] account;
+        sip: URIs are called directly.
+        """
+        fwd = self.cfg.forward
+        reg = None
+        if fwd.account is not None:
+            reg = self.registrations[fwd.account - 1]
+        elif fwd.gateway is None and self.registrations:
+            reg = self.registrations[0]
+        creds = reg.credentials if reg else None
+        from_uri = reg.aor if reg else f"sip:{self.cfg.contact_user}@{self.ip}"
+
+        if target.lower().startswith(("sip:", "sips:")):
+            uri = parse_uri(target)
+            host, port, ruri = uri.host, uri.port or 5060, target
+        else:
+            if fwd.gateway is not None:
+                host, port = split_hostport(fwd.gateway)
+                domain = fwd.domain or host
+            elif reg is not None:
+                host, port = split_hostport(reg.cfg.proxy or reg.cfg.registrar)
+                domain = fwd.domain or reg.domain
+            else:
+                raise OSError("no [[register]] account or forward.gateway to dial out through")
+            ruri = f"sip:{target}@{domain}"
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            host, port, family=socket.AF_INET, type=socket.SOCK_DGRAM)
+        return ruri, (infos[0][4][0], infos[0][4][1]), creds, from_uri
+
     def find_credentials(self, realm: str) -> tuple[str, str] | None:
         if not self.registrations:
             return None
@@ -218,14 +270,19 @@ class Server:
             if msg.is_request:
                 self._on_request(msg, addr)
             else:
-                self._on_response(msg)
+                self._on_response(msg, addr)
         except SipParseError as exc:
             log.debug("bad SIP message from %s:%d: %s", *addr, exc)
         except Exception:
             log.exception("error while handling SIP message from %s:%d", *addr)
 
-    def _on_response(self, msg: SipMessage) -> None:
-        future = self.client_transactions.get(via_branch(msg.get("Via")) or "")
+    def _on_response(self, msg: SipMessage, addr) -> None:
+        branch = via_branch(msg.get("Via")) or ""
+        leg = self.invite_clients.get(branch)
+        if leg is not None:
+            leg.on_response(msg, addr)
+            return
+        future = self.client_transactions.get(branch)
         if future is not None and not future.done() and msg.status >= 200:
             future.set_result(msg)
 

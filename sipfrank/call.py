@@ -1,4 +1,4 @@
-"""One inbound call: answer, play the clip, hang up."""
+"""One inbound call: answer, play the clip (or forward the call), hang up."""
 
 from __future__ import annotations
 
@@ -10,10 +10,12 @@ from typing import TYPE_CHECKING
 
 from . import g711
 from .audio import source_name
-from .routing import extract_numbers
+from .forward import OutboundCall
+from .register import split_hostport
+from .routing import extract_numbers, normalize_number
 from .rtp import RtpSession
 from .sdp import NAME_TO_PT, build_sdp, choose_codec, parse_sdp
-from .sipmsg import (ALLOW, T1, T2, TIMER_B, SipMessage, SipParseError, new_tag,
+from .sipmsg import (ALLOW, TIMER_B, SipMessage, SipParseError, new_tag,
                      parse_name_addr, parse_uri)
 
 if TYPE_CHECKING:
@@ -49,6 +51,10 @@ class Call:
         self.hangup = asyncio.Event()
 
         self.rtp: RtpSession | None = None
+        self.rtp_b: RtpSession | None = None      # media towards the forward target
+        self.leg: OutboundCall | None = None       # outgoing call when forwarding
+        self._ringing_sent = False
+        self._early_media = False
         self.offer = None
         self.codec: tuple[int, str] | None = None
         self.sdp_id = random.randint(1, 2**31)
@@ -90,10 +96,13 @@ class Call:
             log.warning("[%s] %s -> %s: no audio available, rejecting", self.log_id, caller, called)
             self._final(404, "Not Found")
             return
-        clip = self.server.library.get(selection.audio)
-        log.log(logging.WARNING if selection.fallback else logging.INFO,
-                "[%s] %s -> %s from %s:%d: %s (%s)", self.log_id, caller, called,
-                 *self.addr, source_name(selection.audio), selection.describe())
+        if selection.forward:
+            log.info("[%s] %s -> %s from %s:%d: forwarding to %s (%s)", self.log_id, caller, called,
+                     *self.addr, selection.forward, selection.describe())
+        else:
+            log.log(logging.WARNING if selection.fallback else logging.INFO,
+                    "[%s] %s -> %s from %s:%d: %s (%s)", self.log_id, caller, called,
+                    *self.addr, source_name(selection.audio), selection.describe())
 
         if inv.body:
             self.offer = parse_sdp(inv.body)
@@ -115,7 +124,20 @@ class Call:
             self._final(503, "Service Unavailable")
             return
 
-        if self.cfg.ring_seconds > 0:
+        if selection.forward:
+            failure = await self._forward(selection.forward, caller)
+            if failure is None:
+                return  # bridged and finished, or redirected
+            if selection.audio is None:
+                log.warning("[%s] forward to %s failed (%d %s), no audio to play instead",
+                            self.log_id, selection.forward, *failure)
+                self._final(*failure)
+                return
+            log.warning("[%s] forward to %s failed (%d %s), playing %s instead", self.log_id,
+                        selection.forward, *failure, source_name(selection.audio))
+        clip = self.server.library.get(selection.audio)
+
+        if self.cfg.ring_seconds > 0 and not self._ringing_sent:
             self._send_invite_response(180, "Ringing")
             await asyncio.sleep(self.cfg.ring_seconds)
 
@@ -159,6 +181,130 @@ class Call:
                 return
         await self._send_bye()
 
+    # ------------------------------------------------------------------ forwarding
+    async def _forward(self, target: str, caller: str) -> tuple[int, str] | None:
+        """Forward the call to target. Returns None when done, else (status, reason) of the failure."""
+        fwd = self.cfg.forward
+        if fwd.mode == "redirect":
+            contact = target if target.lower().startswith(("sip:", "sips:")) \
+                else f"sip:{target}@{self._redirect_domain()}"
+            log.info("[%s] redirecting caller to %s", self.log_id, contact)
+            self._final(302, "Moved Temporarily", headers=[("Contact", f"<{contact}>")])
+            return None
+        if self.offer is None or self.codec is None:
+            log.warning("[%s] cannot bridge a call without SDP offer", self.log_id)
+            return 488, "Not Acceptable Here"
+        try:
+            ruri, addr, creds, from_uri = await self.server.dial_out_route(target)
+        except OSError as exc:
+            log.warning("[%s] cannot reach forward route for %s: %s", self.log_id, target, exc)
+            return 503, "Service Unavailable"
+        self.rtp_b = await RtpSession.open(self.cfg.listen, self.cfg.rtp_port_min,
+                                           self.cfg.rtp_port_max, self.cfg.symmetric_rtp)
+        if self.rtp_b is None:
+            log.error("[%s] no free RTP port for forwarding", self.log_id)
+            return 503, "Service Unavailable"
+
+        headers, display = [], ""
+        number = normalize_number(caller, self.cfg.default_country)
+        if fwd.caller_id == "original" and number:
+            domain = parse_uri(ruri).host or self.server.ip
+            from_uri = f"sip:+{number}@{domain}"
+            headers.append(("P-Preferred-Identity", f"<{from_uri}>"))
+            display = f"+{number}"
+        sdp = build_sdp(self.server.ip, self.rtp_b.port, [self.codec], self.sdp_id + 1, self.sdp_id + 1)
+        leg = self.leg = OutboundCall(self.server, ruri=ruri, from_uri=from_uri, sdp=sdp, addr=addr,
+                                      creds=creds, log_id=self.log_id, extra_headers=headers,
+                                      display=display)
+        leg.on_provisional = self._on_leg_provisional
+        try:
+            resp = await leg.invite(fwd.ring_timeout)
+        except asyncio.CancelledError:   # caller gave up while it was ringing
+            self._spawn(leg.terminate())
+            raise
+        if resp is None or resp.status >= 300:
+            self._disconnect_media()
+            leg.close()
+            return (480, "Temporarily Unavailable") if resp is None else (resp.status, resp.reason)
+        answer = parse_sdp(resp.body) if resp.body else None
+        if answer is None or answer.address is None or self.codec[0] not in answer.payloads:
+            log.warning("[%s] forward target answered with unusable SDP", self.log_id)
+            self._disconnect_media()
+            await leg.bye()
+            leg.close()
+            return 488, "Not Acceptable Here"
+
+        self._connect_media(answer)
+        self.answered = True
+        self._final(200, "OK", body=self._local_sdp(), headers=[("Allow", ALLOW)])
+        log.info("[%s] connected to %s", self.log_id, target)
+
+        a_hangup = asyncio.create_task(self.hangup.wait())
+        b_hangup = asyncio.create_task(leg.hangup.wait())
+        ack_watch = asyncio.create_task(self._watch_ack())
+        try:
+            done, _ = await asyncio.wait({a_hangup, b_hangup}, timeout=fwd.max_duration,
+                                         return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (a_hangup, b_hangup, ack_watch):
+                task.cancel()
+        if leg.remote_hungup:
+            log.info("[%s] forward target hung up", self.log_id)
+            await self._send_bye()
+        elif self.remote_hungup:
+            log.info("[%s] caller hung up", self.log_id)
+            await leg.bye()
+        else:
+            if not done:
+                log.warning("[%s] forwarded call reached max_duration (%gs), hanging up",
+                            self.log_id, fwd.max_duration)
+            await asyncio.gather(self._send_bye(), leg.bye())
+        leg.close()
+        return None
+
+    def _on_leg_provisional(self, msg: SipMessage) -> None:
+        """Pass ringing / early media (ringback, announcements) on to the caller."""
+        if self.final_sent:
+            return
+        if msg.status == 183 and msg.body and not self._early_media:
+            answer = parse_sdp(msg.body)
+            if answer is not None and answer.address and self.codec[0] in answer.payloads:
+                self._early_media = True
+                self._connect_media(answer)
+                self._send_invite_response(183, "Session Progress", body=self._local_sdp())
+                return
+        if msg.status == 180 and not self._ringing_sent and not self._early_media:
+            self._send_invite_response(180, "Ringing")
+
+    def _connect_media(self, answer) -> None:
+        """Relay RTP between the caller and the forward target (no transcoding needed:
+        the target was only offered the codec the caller chose)."""
+        self.rtp_b.remote = answer.address
+        if not self.rtp.latched:
+            self.rtp.remote = self.offer.address
+        self.rtp.on_packet = self.rtp_b.send
+        self.rtp_b.on_packet = self.rtp.send
+
+    def _disconnect_media(self) -> None:
+        if self.rtp is not None:
+            self.rtp.on_packet = None
+        if self.rtp_b is not None:
+            self.rtp_b.close()
+
+    def _redirect_domain(self) -> str:
+        fwd = self.cfg.forward
+        if fwd.domain:
+            return fwd.domain
+        if self.server.registrations:
+            reg = self.server.registrations[(fwd.account or 1) - 1]
+            return reg.domain
+        if fwd.gateway:
+            return split_hostport(fwd.gateway)[0]
+        try:
+            return parse_uri(parse_name_addr(self.invite.get("To")).uri).host or self.server.ip
+        except SipParseError:
+            return self.server.ip
+
     async def _watch_ack(self) -> None:
         try:
             await asyncio.wait_for(self.acked.wait(), TIMER_B)
@@ -170,6 +316,8 @@ class Call:
         self.active = False
         if self.rtp is not None:
             self.rtp.close()
+        if self.rtp_b is not None:
+            self.rtp_b.close()
         # keep the call around a little to absorb retransmissions
         asyncio.get_running_loop().call_later(TIMER_B, self.server.forget_call, self)
 
@@ -179,6 +327,8 @@ class Call:
             self.task.cancel()
             with suppress(asyncio.CancelledError):
                 await self.task
+        if self.leg is not None:
+            await self.leg.terminate()
         if self.answered and not self.remote_hungup:
             await self._send_bye()
         elif not self.final_sent:
@@ -201,6 +351,8 @@ class Call:
     def _send_invite_response(self, status: int, reason: str, *, body: bytes = b"",
                               headers=(), tag: bool = True) -> bytes:
         headers = list(headers)
+        if status == 180:
+            self._ringing_sent = True
         if 100 < status < 300:
             headers.append(("Contact", self.server.contact()))
         resp = self.server.make_response(self.invite, self.addr, status, reason,
@@ -216,25 +368,9 @@ class Call:
             return
         self.final_sent = True
         data = self._send_invite_response(status, reason, body=body, headers=headers)
-        self._spawn(self._retransmit(data, self.acked))
+        self._spawn(self.server.retransmit(data, self.addr, self.acked))
         if status >= 300:
             self.active = False
-
-    async def _retransmit(self, data: bytes, until: asyncio.Event) -> None:
-        """Resend a final INVITE response until it is ACKed (RFC 3261 timer G/H)."""
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + TIMER_B
-        interval = T1
-        while not until.is_set():
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                return
-            with suppress(TimeoutError):
-                await asyncio.wait_for(until.wait(), min(interval, remaining))
-                return
-            if loop.time() < deadline:
-                self.server.send_bytes(data, self.addr)
-            interval = min(interval * 2, T2)
 
     async def _send_bye(self) -> None:
         if self.bye_sent:
@@ -344,7 +480,7 @@ class Call:
         self.server.send_bytes(data, addr)
         acked = asyncio.Event()
         self.dialog_responses[cseq] = (data, acked)
-        self._spawn(self._retransmit(data, acked))
+        self._spawn(self.server.retransmit(data, addr, acked))
 
     def on_update(self, msg: SipMessage, addr) -> None:
         if msg.body and self.rtp is not None:

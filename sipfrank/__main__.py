@@ -21,7 +21,7 @@ def build(cfg: Config) -> tuple[Router, AudioLibrary]:
     library = AudioLibrary(timeout=cfg.http_timeout, max_bytes=int(cfg.max_download_mb * 1024 * 1024))
     library.preload(sorted(cfg.all_audio_files()))
     router = Router(cfg.country_audio, cfg.default_audio, cfg.route_by, cfg.default_country,
-                    available=library.available)
+                    available=library.available, country_forward=cfg.forward.countries)
     return router, library
 
 
@@ -68,6 +68,8 @@ def main(argv: list[str] | None = None) -> int:
         log.info("+%-6s -> %s", prefix, ", ".join(map(source_name, paths)))
     if cfg.default_audio:
         log.info("%-7s -> %s", "default", ", ".join(map(source_name, cfg.default_audio)))
+    for prefix, target in sorted(cfg.forward.countries.items()):
+        log.info("+%-6s => forward to %s (%s)", prefix, target, cfg.forward.mode)
     if cfg.default_audio and not any(map(library.available, cfg.default_audio)):
         log.warning("the default audio is unavailable too: calls without other audio are "
                     "rejected (404) until a download succeeds")
