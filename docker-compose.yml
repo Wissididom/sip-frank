@@ -1,0 +1,9 @@
+services:
+  sip-frank:
+    build: .
+    restart: unless-stopped
+    # Host networking avoids Docker NAT mangling SIP/RTP and publishing 1000 UDP ports.
+    network_mode: host
+    volumes:
+      - ./config.toml:/app/config.toml:ro
+      - ./audio:/app/audio:ro

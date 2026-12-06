@@ -1,0 +1,58 @@
+# sip-frank configuration. Copy to config.toml and adjust.
+
+[sip]
+listen = "0.0.0.0"          # address to bind (IPv4)
+port = 5060
+# IP put into Contact/Via/SDP. Must be reachable by the caller / provider.
+# Set this to your public IP when running behind NAT. Empty = auto-detect local IP.
+public_ip = ""
+user_agent = "sip-frank"
+max_calls = 50
+# Only accept INVITEs from these networks (e.g. your SIP provider). Empty = everyone.
+# Strongly recommended on a public server: SIP scanners will find you within hours.
+allowed_sources = []        # e.g. ["217.10.68.0/24", "212.9.44.0/24"]
+
+[rtp]
+port_min = 10000            # make sure this UDP range is open in your firewall
+port_max = 10999
+symmetric = true            # send RTP back to where the caller's RTP comes from (NAT friendly)
+
+[call]
+ring_seconds = 1.0          # send 180 Ringing and wait before answering (0 = answer at once)
+hangup_delay = 0.5          # pause after the message before sending BYE
+# Which number decides the audio file, tried in this order:
+#   "caller" = the number of the person calling (P-Asserted-Identity / From)
+#              e.g. a +43 caller hears the Austrian message on your German number
+#   "called" = the number that was dialled (one number per country, like frankgehtran.de)
+# Callers with no or a hidden number (or an unmapped country) get audio.default.
+route_by = ["caller"]
+# Country assumed for national numbers like "0170 1234567" (single leading 0),
+# i.e. the country of your SIP provider. "0043..." / "+43..." stay international.
+default_country = "+49"
+codecs = ["PCMA", "PCMU"]   # G.711 A-law (Europe) and µ-law
+
+[audio]
+directory = "audio"         # relative to this file
+default = "default.mp3"     # used when no prefix matches (remove to reject such calls with 404)
+
+# Prefix -> file (or list of files, one is picked at random).
+# Longest prefix wins, so "+4930" (Berlin) would beat "+49".
+# Formats: .mp3 (and .ogg, .m4a, .flac, ... anything ffmpeg reads) need ffmpeg installed;
+# .wav (PCM) works without it. Files are decoded once at startup, not per call.
+[audio.countries]
+"+49" = "de.mp3"            # Germany
+"+43" = "at.mp3"            # Austria
+"+41" = "ch.mp3"            # Switzerland
+# "+44" = "uk.mp3"
+# "+1"  = ["us-1.mp3", "us-2.wav"]   # formats can be mixed
+
+# Optional: register at a SIP provider so calls to your phone number(s) reach sip-frank.
+# Repeat the [[register]] block for several accounts / countries.
+# [[register]]
+# registrar = "sipgate.de"          # host[:port]
+# username = "1234567e0"
+# password = "secret"
+# auth_username = ""                # if different from username
+# domain = ""                       # SIP domain if different from registrar host
+# proxy = ""                        # outbound proxy host[:port]
+# expires = 300

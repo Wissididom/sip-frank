@@ -1,0 +1,18 @@
+# systemd unit. Install: copy the project to /opt/sip-frank, then
+#   sudo cp sip-frank.service /etc/systemd/system/ && sudo systemctl enable --now sip-frank
+[Unit]
+Description=sip-frank SIP announcement server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/sip-frank
+ExecStart=/usr/bin/python3 -m sipfrank -c /opt/sip-frank/config.toml
+Restart=on-failure
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
