@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-import socket
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from .config import RegisterConfig
+from .net import same_ip, uri_host
 from .sipmsg import ALLOW, SipMessage, SipParseError, new_call_id, new_tag, parse_name_addr, parse_uri
 
 if TYPE_CHECKING:
@@ -34,7 +34,7 @@ class Registration:
     def __init__(self, server: Server, cfg: RegisterConfig):
         self.server = server
         self.cfg = cfg
-        self.domain = cfg.domain or split_hostport(cfg.registrar)[0]
+        self.domain = cfg.domain or uri_host(split_hostport(cfg.registrar)[0])
         self.aor = f"sip:{cfg.username}@{self.domain}"
         self.call_id = new_call_id(self.domain)
         self.from_tag = new_tag()
@@ -60,10 +60,7 @@ class Registration:
                 log.info("unregistered %s", self.aor)
 
     async def _resolve(self) -> tuple[str, int]:
-        host, port = split_hostport(self.cfg.proxy or self.cfg.registrar)
-        infos = await asyncio.get_running_loop().getaddrinfo(
-            host, port, family=socket.AF_INET, type=socket.SOCK_DGRAM)
-        return infos[0][4][0], infos[0][4][1]
+        return await self.server.resolve(*split_hostport(self.cfg.proxy or self.cfg.registrar))
 
     async def _run(self) -> None:
         while True:
@@ -95,13 +92,14 @@ class Registration:
 
     def _contact(self) -> str:
         user = self.cfg.contact_user or self.cfg.username
-        return f"<sip:{user}@{self.server.ip}:{self.server.port};transport=udp>"
+        host = uri_host(self.server.local_ip(self.addr[0]))
+        return f"<sip:{user}@{host}:{self.server.port};transport=udp>"
 
     async def _register(self, expires: int) -> int | None:
         def build(auth: tuple[str, str] | None) -> SipMessage:
             self.cseq += 1
             req = SipMessage(method="REGISTER", uri=f"sip:{self.domain}")
-            req.add("Via", self.server.via())
+            req.add("Via", self.server.via(self.addr[0]))
             req.add("Max-Forwards", "70")
             req.add("From", f"<{self.aor}>;tag={self.from_tag}")
             req.add("To", f"<{self.aor}>")
@@ -138,7 +136,7 @@ class Registration:
             except SipParseError:
                 continue
             value = na.params.get("expires")
-            if value and value.isdigit() and uri.host == self.server.ip and \
+            if value and value.isdigit() and same_ip(uri.host, self.server.local_ip(self.addr[0])) and \
                     (uri.port or 5060) == self.server.port:
                 return int(value)
         value = (resp.get("Expires") or "").strip()

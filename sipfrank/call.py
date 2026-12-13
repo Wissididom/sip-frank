@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from . import g711
 from .audio import source_name
 from .forward import OutboundCall
+from .net import is_ipv6, uri_host
 from .register import split_hostport
 from .routing import extract_numbers, normalize_number
 from .rtp import RtpSession
@@ -109,6 +110,11 @@ class Call:
             if self.offer is None or self.offer.port == 0:
                 self._final(488, "Not Acceptable Here")
                 return
+            if self.offer.ip and is_ipv6(self.offer.ip) and self.server.ip6 is None:
+                log.warning("[%s] caller offered IPv6 media, but sip.ipv6 is disabled", self.log_id)
+                self._final(488, "Not Acceptable Here",
+                            headers=[("Warning", '300 sip-frank "Incompatible network protocol"')])
+                return
             self.codec = choose_codec(self.offer, self.cfg.codecs)
             if self.codec is None:
                 log.warning("[%s] no common codec in offer %s", self.log_id, self.offer.payloads)
@@ -116,7 +122,7 @@ class Call:
                             headers=[("Warning", '305 sip-frank "Incompatible media format"')])
                 return
 
-        self.rtp = await RtpSession.open(self.cfg.listen, self.cfg.rtp_port_min,
+        self.rtp = await RtpSession.open(self.server.rtp_listen(self._media_peer()), self.cfg.rtp_port_min,
                                          self.cfg.rtp_port_max, self.cfg.symmetric_rtp)
         if self.rtp is None:
             log.error("[%s] no free RTP port in %d-%d", self.log_id,
@@ -199,7 +205,7 @@ class Call:
         except OSError as exc:
             log.warning("[%s] cannot reach forward route for %s: %s", self.log_id, target, exc)
             return 503, "Service Unavailable"
-        self.rtp_b = await RtpSession.open(self.cfg.listen, self.cfg.rtp_port_min,
+        self.rtp_b = await RtpSession.open(self.server.rtp_listen(addr[0]), self.cfg.rtp_port_min,
                                            self.cfg.rtp_port_max, self.cfg.symmetric_rtp)
         if self.rtp_b is None:
             log.error("[%s] no free RTP port for forwarding", self.log_id)
@@ -208,11 +214,12 @@ class Call:
         headers, display = [], ""
         number = normalize_number(caller, self.cfg.default_country)
         if fwd.caller_id == "original" and number:
-            domain = parse_uri(ruri).host or self.server.ip
+            domain = uri_host(parse_uri(ruri).host or self.server.ip)
             from_uri = f"sip:+{number}@{domain}"
             headers.append(("P-Preferred-Identity", f"<{from_uri}>"))
             display = f"+{number}"
-        sdp = build_sdp(self.server.ip, self.rtp_b.port, [self.codec], self.sdp_id + 1, self.sdp_id + 1)
+        sdp = build_sdp(self.server.local_ip(addr[0]), self.rtp_b.port, [self.codec],
+                        self.sdp_id + 1, self.sdp_id + 1)
         leg = self.leg = OutboundCall(self.server, ruri=ruri, from_uri=from_uri, sdp=sdp, addr=addr,
                                       creds=creds, log_id=self.log_id, extra_headers=headers,
                                       display=display)
@@ -299,11 +306,11 @@ class Call:
             reg = self.server.registrations[(fwd.account or 1) - 1]
             return reg.domain
         if fwd.gateway:
-            return split_hostport(fwd.gateway)[0]
+            return uri_host(split_hostport(fwd.gateway)[0])
         try:
-            return parse_uri(parse_name_addr(self.invite.get("To")).uri).host or self.server.ip
+            return uri_host(parse_uri(parse_name_addr(self.invite.get("To")).uri).host or self.server.ip)
         except SipParseError:
-            return self.server.ip
+            return uri_host(self.server.ip)
 
     async def _watch_ack(self) -> None:
         try:
@@ -340,9 +347,14 @@ class Call:
         self._background.add(task)
         task.add_done_callback(self._background.discard)
 
+    def _media_peer(self) -> str:
+        """The address the caller's media comes from: the SDP offer's, else the SIP sender's."""
+        return self.offer.ip if self.offer is not None and self.offer.ip else self.addr[0]
+
     def _local_sdp(self) -> bytes:
         codecs = [self.codec] if self.codec else [(NAME_TO_PT[c], c) for c in self.cfg.codecs]
-        return build_sdp(self.server.ip, self.rtp.port, codecs, self.sdp_id, self.sdp_id)
+        ip = self.server.ip6 if self.rtp.ipv6 else self.server.ip
+        return build_sdp(ip, self.rtp.port, codecs, self.sdp_id, self.sdp_id)
 
     def _local_party(self) -> str:
         to = self.invite.get("To", "")
@@ -354,7 +366,7 @@ class Call:
         if status == 180:
             self._ringing_sent = True
         if 100 < status < 300:
-            headers.append(("Contact", self.server.contact()))
+            headers.append(("Contact", self.server.contact(self.addr[0])))
         resp = self.server.make_response(self.invite, self.addr, status, reason,
                                          to_tag=self.local_tag if tag else None,
                                          body=body, headers=headers)
@@ -392,7 +404,7 @@ class Call:
                     ruri = parse_name_addr(routes[0]).uri
                     routes = routes[1:] + [f"<{self.remote_target}>"]
             req = SipMessage(method="BYE", uri=ruri)
-            req.add("Via", self.server.via())
+            req.add("Via", self.server.via(self.addr[0]))
             req.add("Max-Forwards", "70")
             for route in routes:
                 req.add("Route", route)
@@ -475,7 +487,8 @@ class Call:
             return
         resp = self.server.make_response(msg, addr, 200, "OK", to_tag=self.local_tag,
                                          body=self._local_sdp(),
-                                         headers=[("Contact", self.server.contact()), ("Allow", ALLOW)])
+                                         headers=[("Contact", self.server.contact(self.addr[0])),
+                                                  ("Allow", ALLOW)])
         data = resp.to_bytes()
         self.server.send_bytes(data, addr)
         acked = asyncio.Event()
@@ -488,7 +501,7 @@ class Call:
                 self.server.reply(msg, addr, 488, "Not Acceptable Here", to_tag=self.local_tag)
                 return
             self.server.reply(msg, addr, 200, "OK", to_tag=self.local_tag, body=self._local_sdp(),
-                              headers=[("Contact", self.server.contact())])
+                              headers=[("Contact", self.server.contact(self.addr[0]))])
         else:
             self.server.reply(msg, addr, 200, "OK", to_tag=self.local_tag)
 

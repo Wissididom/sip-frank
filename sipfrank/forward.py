@@ -65,14 +65,14 @@ class OutboundCall:
     def _build_invite(self, auth: tuple[str, str] | None) -> SipMessage:
         self.cseq += 1
         req = SipMessage(method="INVITE", uri=self.ruri)
-        via = self.server.via()
+        via = self.server.via(self.addr[0])
         req.add("Via", via)
         req.add("Max-Forwards", "70")
         req.add("From", self.from_hdr)
         req.add("To", self.to_hdr)
         req.add("Call-ID", self.call_id)
         req.add("CSeq", f"{self.cseq} INVITE")
-        req.add("Contact", self.server.contact())
+        req.add("Contact", self.server.contact(self.addr[0]))
         req.add("Allow", ALLOW)
         req.add("User-Agent", self.server.cfg.user_agent)
         for name, value in self.extra_headers:
@@ -184,7 +184,7 @@ class OutboundCall:
 
     def _build_ack_2xx(self, num: int) -> SipMessage:
         ack = SipMessage(method="ACK", uri=self.remote_target)
-        ack.add("Via", self.server.via())
+        ack.add("Via", self.server.via(self.addr[0]))
         ack.add("Max-Forwards", "70")
         for route in self.route_set:
             ack.add("Route", route)
@@ -255,7 +255,7 @@ class OutboundCall:
         def build(auth):
             self.cseq += 1
             req = SipMessage(method="BYE", uri=self.remote_target)
-            req.add("Via", self.server.via())
+            req.add("Via", self.server.via(self.addr[0]))
             req.add("Max-Forwards", "70")
             for route in self.route_set:
                 req.add("Route", route)
@@ -290,7 +290,8 @@ class OutboundCall:
             self.server.reply(msg, addr, 481, "Call/Transaction Does Not Exist")
             return
         resp = self.server.make_response(msg, addr, 200, "OK", body=self.sdp,
-                                         headers=[("Contact", self.server.contact()), ("Allow", ALLOW)])
+                                         headers=[("Contact", self.server.contact(self.addr[0])),
+                                                  ("Allow", ALLOW)])
         data = resp.to_bytes()
         self.server.send_bytes(data, addr)
         acked = asyncio.Event()
@@ -306,7 +307,7 @@ class OutboundCall:
 
     def on_update(self, msg: SipMessage, addr) -> None:
         self.server.reply(msg, addr, 200, "OK", body=self.sdp if msg.body else b"",
-                          headers=[("Contact", self.server.contact())])
+                          headers=[("Contact", self.server.contact(self.addr[0]))])
 
     def on_cancel(self, msg: SipMessage, addr) -> None:
         self.server.reply(msg, addr, 481, "Call/Transaction Does Not Exist")

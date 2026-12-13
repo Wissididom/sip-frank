@@ -51,6 +51,9 @@ class Config:
     listen: str = "0.0.0.0"
     port: int = 5060
     public_ip: str | None = None
+    ipv6: bool = False              # also serve SIP/RTP over IPv6 (off by default)
+    listen6: str = "::"
+    public_ip6: str | None = None
     user_agent: str = "sip-frank"
     contact_user: str = "frank"
     max_calls: int = 50
@@ -100,6 +103,24 @@ def _get(section: dict, key: str, typ, default):
     raise ConfigError(f"'{key}' must be of type {typ.__name__}, got {value!r}")
 
 
+def _check_ip(key: str, value: str | None, version: int) -> None:
+    """IPv4 keys only reject IPv6 literals (a hostname in public_ip stays allowed);
+    IPv6 keys must be IPv6 addresses."""
+    if value is None:
+        return
+    if version == 4:
+        if ":" in value:
+            raise ConfigError(f"{key} must be an IPv4 address, got {value!r} "
+                              "(use sip.ipv6 = true with listen6 / public_ip6 for IPv6)")
+        return
+    try:
+        ok = ipaddress.ip_address(value).version == 6
+    except ValueError:
+        ok = False
+    if not ok:
+        raise ConfigError(f"{key} must be an IPv6 address, got {value!r}")
+
+
 def parse_config(data: dict, base_dir: Path) -> Config:
     cfg = Config()
     sip, rtp, call, audio = (data.get(k, {}) for k in ("sip", "rtp", "call", "audio"))
@@ -107,6 +128,13 @@ def parse_config(data: dict, base_dir: Path) -> Config:
     cfg.listen = _get(sip, "listen", str, cfg.listen)
     cfg.port = _get(sip, "port", int, cfg.port)
     cfg.public_ip = _get(sip, "public_ip", str, None) or None
+    cfg.ipv6 = _get(sip, "ipv6", bool, cfg.ipv6)
+    cfg.listen6 = _get(sip, "listen6", str, cfg.listen6)
+    cfg.public_ip6 = _get(sip, "public_ip6", str, None) or None
+    _check_ip("sip.listen", cfg.listen, 4)
+    _check_ip("sip.public_ip", cfg.public_ip, 4)
+    _check_ip("sip.listen6", cfg.listen6, 6)
+    _check_ip("sip.public_ip6", cfg.public_ip6, 6)
     cfg.user_agent = _get(sip, "user_agent", str, cfg.user_agent)
     cfg.contact_user = _get(sip, "contact_user", str, cfg.contact_user)
     cfg.max_calls = _get(sip, "max_calls", int, cfg.max_calls)
