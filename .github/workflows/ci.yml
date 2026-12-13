@@ -42,7 +42,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
       - name: Run tests
-        run: python -m unittest discover -s tests -t . -v
+        shell: bash  # explicit bash enables pipefail, so a failing test run still fails the step
+        env:
+          FFMPEG: ${{ matrix.ffmpeg }}
+        run: |
+          python -m unittest discover -s tests -t . -v 2>&1 | tee test.log
+          # ffmpeg tests skip themselves when ffmpeg is missing; that must not go unnoticed here
+          if [ "$FFMPEG" = true ] && grep -q "skipped 'ffmpeg not installed'" test.log; then
+            echo "::error::ffmpeg tests were skipped although ffmpeg should be installed"
+            exit 1
+          fi
 
       - name: Check example config and bundled audio
         if: matrix.ffmpeg
@@ -59,8 +68,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
+      - name: Install lint tools
+        run: python -m pip install -r requirements-dev.txt
       - name: Ruff
-        run: pipx run ruff==0.17.7 check --output-format=github sipfrank tests
+        run: ruff check --output-format=github sipfrank tests
       - name: ShellCheck
         run: shellcheck scripts/*.sh
 
@@ -96,6 +107,21 @@ jobs:
 
       - name: Smoke test (config + mp3 decoding inside the image)
         run: docker run --rm sip-frank:ci --check
+
+      - name: Build arm64 image for smoke test
+        if: env.PUBLISH == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/arm64
+          load: true
+          tags: sip-frank:ci-arm64
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test arm64 image (emulated)
+        if: env.PUBLISH == 'true'
+        run: docker run --rm --platform linux/arm64 sip-frank:ci-arm64 --check
 
       - name: Image metadata
         id: meta
