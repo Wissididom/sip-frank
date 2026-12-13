@@ -1,0 +1,2 @@
+# Lint tooling for CI; kept here so Dependabot can update it
+ruff==0.17.7
