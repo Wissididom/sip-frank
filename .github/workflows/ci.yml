@@ -80,7 +80,7 @@ jobs:
       - uses: docker/setup-buildx-action@v4
 
       - name: Build image for smoke test
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           load: true
@@ -113,7 +113,7 @@ jobs:
 
       - name: Build and push (amd64 + arm64)
         if: env.PUBLISH == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
