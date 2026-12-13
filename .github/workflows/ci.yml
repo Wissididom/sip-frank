@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   test:
-    name: Test (Python ${{ matrix.python }}${{ matrix.ffmpeg && '' || ', no ffmpeg' }})
+    name: Test (Python ${{ matrix.python }}${{ !matrix.ffmpeg && ', no ffmpeg' || '' }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
