@@ -7,6 +7,8 @@ import logging
 import random
 import struct
 
+from .net import is_ipv6, udp_socket
+
 log = logging.getLogger("sipfrank")
 
 SAMPLES_PER_PACKET = 160  # 20 ms at 8 kHz
@@ -17,7 +19,8 @@ class RtpSession(asyncio.DatagramProtocol):
     def __init__(self, symmetric: bool) -> None:
         self.transport: asyncio.DatagramTransport | None = None
         self.port = 0
-        self.remote: tuple[str, int] | None = None
+        self.ipv6 = False
+        self._remote: tuple[str, int] | None = None
         self.symmetric = symmetric
         self.latched = False
         self.closed = False
@@ -25,18 +28,32 @@ class RtpSession(asyncio.DatagramProtocol):
 
     @classmethod
     async def open(cls, host: str, port_min: int, port_max: int, symmetric: bool) -> RtpSession | None:
+        """Bind a socket on `host` (IPv4 or IPv6) to a free even port of the range."""
         loop = asyncio.get_running_loop()
         ports = list(range(port_min + (port_min % 2), port_max + 1, 2))
         start = random.randrange(len(ports)) if ports else 0
         for port in ports[start:] + ports[:start]:
             try:
-                _, proto = await loop.create_datagram_endpoint(
-                    lambda: cls(symmetric), local_addr=(host, port))
+                sock = udp_socket(host, port)
             except OSError:
                 continue
+            _, proto = await loop.create_datagram_endpoint(lambda: cls(symmetric), sock=sock)
             proto.port = port
+            proto.ipv6 = is_ipv6(host)
             return proto
         return None
+
+    @property
+    def remote(self) -> tuple[str, int] | None:
+        return self._remote
+
+    @remote.setter
+    def remote(self, addr: tuple[str, int] | None) -> None:
+        # The socket speaks one address family; an address of the other one can't be used.
+        if addr is not None and is_ipv6(addr[0]) != self.ipv6:
+            log.debug("ignoring RTP address %s:%d of the other IP version", *addr)
+            return
+        self._remote = addr
 
     def connection_made(self, transport) -> None:
         self.transport = transport

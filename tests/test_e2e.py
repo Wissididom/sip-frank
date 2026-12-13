@@ -13,6 +13,7 @@ from pathlib import Path
 
 from sipfrank.__main__ import build
 from sipfrank.config import parse_config
+from sipfrank.net import sdp_addrtype, uri_host
 from sipfrank.digest import build_authorization, parse_challenge
 from sipfrank.server import Server
 from sipfrank.sipmsg import SipMessage, new_branch, new_call_id, parse_message
@@ -46,21 +47,23 @@ class Endpoint(asyncio.DatagramProtocol):
         return self.transport.get_extra_info("sockname")[1]
 
 
-async def endpoint() -> Endpoint:
+async def endpoint(host: str = "127.0.0.1") -> Endpoint:
     loop = asyncio.get_running_loop()
-    _, proto = await loop.create_datagram_endpoint(Endpoint, local_addr=("127.0.0.1", 0))
+    _, proto = await loop.create_datagram_endpoint(Endpoint, local_addr=(host, 0))
     return proto
 
 
 class Phone:
     """A tiny SIP user agent client."""
 
-    def __init__(self, server_port: int):
-        self.server = ("127.0.0.1", server_port)
+    def __init__(self, server_port: int, host: str = "127.0.0.1"):
+        self.host = host                  # "::1" makes the phone talk IPv6
+        self.uh = uri_host(host)
+        self.server = (host, server_port)
 
     async def open(self):
-        self.sip = await endpoint()
-        self.rtp = await endpoint()
+        self.sip = await endpoint(self.host)
+        self.rtp = await endpoint(self.host)
         return self
 
     def close(self):
@@ -83,26 +86,27 @@ class Phone:
     def invite(self, to_user, from_user, *, sdp=True, codecs="8 0"):
         self.call_id = new_call_id("phone")
         self.branch = new_branch()
-        msg = SipMessage(method="INVITE", uri=f"sip:{to_user}@127.0.0.1:{self.server[1]}")
-        msg.add("Via", f"SIP/2.0/UDP 127.0.0.1:{self.sip.port};branch={self.branch};rport")
+        msg = SipMessage(method="INVITE", uri=f"sip:{to_user}@{self.uh}:{self.server[1]}")
+        msg.add("Via", f"SIP/2.0/UDP {self.uh}:{self.sip.port};branch={self.branch};rport")
         msg.add("Max-Forwards", "70")
         msg.add("From", f"<sip:{from_user}@phone.test>;tag=phonetag")
         msg.add("To", f"<sip:{to_user}@frank.test>")
         msg.add("Call-ID", self.call_id)
         msg.add("CSeq", "1 INVITE")
-        msg.add("Contact", f"<sip:phone@127.0.0.1:{self.sip.port}>")
+        msg.add("Contact", f"<sip:phone@{self.uh}:{self.sip.port}>")
         if sdp:
             msg.body = self.sdp(codecs)
         self.invite_msg = msg
         self.send(msg)
 
     def sdp(self, codecs="8 0"):
-        return (f"v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"
+        ip, kind = self.host, sdp_addrtype(self.host)
+        return (f"v=0\r\no=- 1 1 IN {kind} {ip}\r\ns=-\r\nc=IN {kind} {ip}\r\nt=0 0\r\n"
                 f"m=audio {self.rtp.port} RTP/AVP {codecs}\r\n").encode()
 
     def ack(self, ok: SipMessage, body=b""):
-        msg = SipMessage(method="ACK", uri=f"sip:frank@127.0.0.1:{self.server[1]}")
-        msg.add("Via", f"SIP/2.0/UDP 127.0.0.1:{self.sip.port};branch={new_branch()};rport")
+        msg = SipMessage(method="ACK", uri=f"sip:frank@{self.uh}:{self.server[1]}")
+        msg.add("Via", f"SIP/2.0/UDP {self.uh}:{self.sip.port};branch={new_branch()};rport")
         msg.add("Max-Forwards", "70")
         msg.add("From", self.invite_msg.get("From"))
         msg.add("To", ok.get("To"))
@@ -113,7 +117,7 @@ class Phone:
 
     def cancel(self):
         msg = SipMessage(method="CANCEL", uri=self.invite_msg.uri)
-        msg.add("Via", f"SIP/2.0/UDP 127.0.0.1:{self.sip.port};branch={self.branch};rport")
+        msg.add("Via", f"SIP/2.0/UDP {self.uh}:{self.sip.port};branch={self.branch};rport")
         msg.add("Max-Forwards", "70")
         msg.add("From", self.invite_msg.get("From"))
         msg.add("To", self.invite_msg.get("To"))

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .net import sdp_addrtype
+
 NAME_TO_PT = {"PCMU": 0, "PCMA": 8}
 _STATIC = {0: "PCMU", 8: "PCMA"}
 
@@ -17,13 +19,13 @@ class AudioMedia:
 
     @property
     def address(self) -> tuple[str, int] | None:
-        if not self.ip or self.ip == "0.0.0.0" or not self.port:
+        if not self.ip or self.ip in ("0.0.0.0", "::") or not self.port:
             return None
         return self.ip, self.port
 
 
 def parse_sdp(body: bytes) -> AudioMedia | None:
-    """Return the first audio stream of an SDP body (IPv4 only)."""
+    """Return the first audio stream of an SDP body (IPv4 or IPv6)."""
     session_ip = None
     media: AudioMedia | None = None
     in_audio = False
@@ -39,7 +41,7 @@ def parse_sdp(body: bytes) -> AudioMedia | None:
                 media = AudioMedia(None, int(parts[1]), [int(p) for p in parts[3:] if p.isdigit()])
         elif key == "c":
             parts = value.split()
-            if len(parts) >= 3 and parts[1] == "IP4":
+            if len(parts) >= 3 and parts[1] in ("IP4", "IP6"):
                 ip = parts[2].split("/")[0]
                 if media is None:
                     session_ip = ip
@@ -72,9 +74,9 @@ def choose_codec(media: AudioMedia, supported: list[str]) -> tuple[int, str] | N
 def build_sdp(ip: str, port: int, codecs: list[tuple[int, str]], session_id: int, version: int) -> bytes:
     lines = [
         "v=0",
-        f"o=- {session_id} {version} IN IP4 {ip}",
+        f"o=- {session_id} {version} IN {sdp_addrtype(ip)} {ip}",
         "s=sip-frank",
-        f"c=IN IP4 {ip}",
+        f"c=IN {sdp_addrtype(ip)} {ip}",
         "t=0 0",
         f"m=audio {port} RTP/AVP {' '.join(str(pt) for pt, _ in codecs)}",
         *(f"a=rtpmap:{pt} {name}/8000" for pt, name in codecs),

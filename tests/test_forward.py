@@ -9,6 +9,7 @@ from pathlib import Path
 from sipfrank.__main__ import build
 from sipfrank.config import ConfigError, parse_config
 from sipfrank.digest import build_authorization, parse_challenge
+from sipfrank.net import sdp_addrtype, uri_host
 from sipfrank.routing import Router
 from sipfrank.sdp import parse_sdp
 from sipfrank.server import Server
@@ -25,9 +26,13 @@ def rtp_packet(seq: int, pt: int = 8) -> bytes:
 class Provider:
     """Fake SIP provider: answers REGISTER, plays the far end of forwarded calls."""
 
+    def __init__(self, host: str = "127.0.0.1"):
+        self.host = host                  # "::1" makes the provider talk IPv6
+        self.uh = uri_host(host)
+
     async def open(self):
-        self.sip = await endpoint()
-        self.rtp = await endpoint()
+        self.sip = await endpoint(self.host)
+        self.rtp = await endpoint(self.host)
         return self
 
     def close(self):
@@ -66,7 +71,7 @@ class Provider:
         resp.add("Call-ID", req.call_id)
         resp.add("CSeq", req.get("CSeq"))
         if 100 < status < 300 and req.method == "INVITE":
-            resp.add("Contact", f"<sip:far@127.0.0.1:{self.port}>")
+            resp.add("Contact", f"<sip:far@{self.uh}:{self.port}>")
         for header in headers:
             resp.add(*header)
         if body:
@@ -75,13 +80,14 @@ class Provider:
         self.sip.transport.sendto(resp.to_bytes(), addr)
 
     def sdp(self, pt=8):
-        return (f"v=0\r\no=- 9 9 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"
+        ip, kind = self.host, sdp_addrtype(self.host)
+        return (f"v=0\r\no=- 9 9 IN {kind} {ip}\r\ns=-\r\nc=IN {kind} {ip}\r\nt=0 0\r\n"
                 f"m=audio {self.rtp.port} RTP/AVP {pt}\r\n").encode()
 
     def bye(self, invite: SipMessage, addr):
         """Hang up a call we answered (we are the UAS of the forwarded leg)."""
-        req = SipMessage(method="BYE", uri=f"sip:frank@{addr[0]}:{addr[1]}")
-        req.add("Via", f"SIP/2.0/UDP 127.0.0.1:{self.port};branch={new_branch()}")
+        req = SipMessage(method="BYE", uri=f"sip:frank@{uri_host(addr[0])}:{addr[1]}")
+        req.add("Via", f"SIP/2.0/UDP {self.uh}:{self.port};branch={new_branch()}")
         req.add("From", invite.get("To") + ";tag=prov")
         req.add("To", invite.get("From"))
         req.add("Call-ID", invite.call_id)

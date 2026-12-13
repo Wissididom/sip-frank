@@ -1,16 +1,26 @@
 # sip-frank configuration. Copy to config.toml and adjust.
 
 [sip]
-listen = "0.0.0.0"          # address to bind (IPv4)
+listen = "0.0.0.0"          # IPv4 address to bind
 port = 5060
-# IP put into Contact/Via/SDP. Must be reachable by the caller / provider.
+# IPv4 address put into Contact/Via/SDP. Must be reachable by the caller / provider.
 # Set this to your public IP when running behind NAT. Empty = auto-detect local IP.
 public_ip = ""
 user_agent = "sip-frank"
 max_calls = 50
 # Only accept INVITEs from these networks (e.g. your SIP provider). Empty = everyone.
 # Strongly recommended on a public server: SIP scanners will find you within hours.
-allowed_sources = []        # e.g. ["217.10.68.0/24", "212.9.44.0/24"]
+allowed_sources = []        # e.g. ["217.10.68.0/24", "212.9.44.0/24"]; IPv6 ranges work too
+
+# IPv6 (off by default): also accept and place calls over IPv6, next to IPv4.
+# Only enable it if your SIP provider supports IPv6 (some use a separate hostname for it)
+# and this machine has a working IPv6 connection. Registrars and forward targets with an
+# IPv6 address are then reached over IPv6.
+ipv6 = false
+listen6 = "::"              # IPv6 address to bind
+# IPv6 address put into Contact/Via/SDP. Empty = auto-detect, which may pick a temporary
+# (privacy) address that changes every few hours: better set your stable address here.
+public_ip6 = ""
 
 [rtp]
 port_min = 10000            # make sure this UDP range is open in your firewall

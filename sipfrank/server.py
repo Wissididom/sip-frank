@@ -13,6 +13,7 @@ from .call import Call
 from .forward import OutboundCall
 from .config import Config
 from .digest import build_authorization, parse_challenge
+from .net import detect_local_ip, is_ipv6, udp_socket, uri_host
 from .register import Registration, split_hostport
 from .routing import Router
 from .sipmsg import (ALLOW, T1, T2, TIMER_B, SipMessage, SipParseError, new_branch, new_tag,
@@ -22,17 +23,6 @@ log = logging.getLogger("sipfrank")
 trace_log = logging.getLogger("sipfrank.trace")
 
 Builder = Callable[[tuple[str, str] | None], SipMessage]
-
-
-def detect_local_ip(listen: str) -> str:
-    if listen not in ("", "0.0.0.0"):
-        return listen
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        try:
-            s.connect(("192.0.2.1", 9))  # no packet is sent for UDP connect
-            return s.getsockname()[0]
-        except OSError:
-            return "127.0.0.1"
 
 
 class _SipProtocol(asyncio.DatagramProtocol):
@@ -52,7 +42,9 @@ class Server:
         self.router = router
         self.library = library
         self.transport: asyncio.DatagramTransport | None = None
+        self.transport6: asyncio.DatagramTransport | None = None   # only with sip.ipv6
         self.ip = config.public_ip or ""
+        self.ip6: str | None = None
         self.port = config.port
         self.calls: dict[str, Call] = {}
         self.client_transactions: dict[str, asyncio.Future] = {}
@@ -65,10 +57,12 @@ class Server:
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
         self.transport, _ = await loop.create_datagram_endpoint(
-            lambda: _SipProtocol(self), local_addr=(self.cfg.listen, self.cfg.port))
+            lambda: _SipProtocol(self), sock=udp_socket(self.cfg.listen or "0.0.0.0", self.cfg.port))
         self.port = self.transport.get_extra_info("sockname")[1]
-        self.ip = self.cfg.public_ip or detect_local_ip(self.cfg.listen)
+        self.ip = self.cfg.public_ip or detect_local_ip(self.cfg.listen) or "127.0.0.1"
         log.info("listening on %s:%d/udp, advertising %s:%d", self.cfg.listen, self.port, self.ip, self.port)
+        if self.cfg.ipv6:
+            await self._start_ipv6()
         for reg in self.registrations:
             reg.start()
         lib = self.library
@@ -81,6 +75,21 @@ class Server:
         if lib.unavailable or (lib.url_sources and self.cfg.refresh_interval > 0):
             self._refresh_task = asyncio.create_task(lib.maintain(self.cfg.refresh_interval))
 
+    async def _start_ipv6(self) -> None:
+        listen6 = self.cfg.listen6
+        try:
+            sock = udp_socket(listen6, self.port)   # same port as IPv4
+        except OSError as exc:
+            raise OSError(f"cannot open IPv6 SIP socket on [{listen6}]:{self.port}: {exc} "
+                          "(set sip.ipv6 = false if this host has no IPv6)") from None
+        self.transport6, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+            lambda: _SipProtocol(self), sock=sock)
+        self.ip6 = self.cfg.public_ip6 or detect_local_ip(listen6, ipv6=True)
+        if self.ip6 is None:
+            self.ip6 = "::1"
+            log.warning("no IPv6 route found: advertising ::1, set sip.public_ip6 to your IPv6 address")
+        log.info("listening on [%s]:%d/udp, advertising [%s]:%d", listen6, self.port, self.ip6, self.port)
+
     async def stop(self) -> None:
         if self._refresh_task is not None:
             self._refresh_task.cancel()
@@ -88,8 +97,9 @@ class Server:
         tasks += [asyncio.create_task(r.stop()) for r in self.registrations]
         if tasks:
             await asyncio.wait(tasks, timeout=5)
-        if self.transport:
-            self.transport.close()
+        for transport in (self.transport, self.transport6):
+            if transport:
+                transport.close()
 
     @property
     def active_calls(self) -> int:
@@ -100,17 +110,38 @@ class Server:
             del self.calls[call.call_id]
 
     # ------------------------------------------------------------------ sending
-    def via(self) -> str:
-        return f"SIP/2.0/UDP {self.ip}:{self.port};branch={new_branch()};rport"
+    def local_ip(self, peer: str) -> str:
+        """Our address as seen by `peer`: the IPv6 one for IPv6 peers, else the IPv4 one."""
+        return self.ip6 if self.ip6 and is_ipv6(peer) else self.ip
 
-    def contact(self) -> str:
-        return f"<sip:{self.cfg.contact_user}@{self.ip}:{self.port}>"
+    def rtp_listen(self, peer: str) -> str:
+        """Where to bind the RTP socket for media exchanged with `peer`."""
+        return self.cfg.listen6 if self.ip6 and is_ipv6(peer) else (self.cfg.listen or "0.0.0.0")
+
+    def via(self, peer: str) -> str:
+        return f"SIP/2.0/UDP {uri_host(self.local_ip(peer))}:{self.port};branch={new_branch()};rport"
+
+    def contact(self, peer: str) -> str:
+        return f"<sip:{self.cfg.contact_user}@{uri_host(self.local_ip(peer))}:{self.port}>"
+
+    async def resolve(self, host: str, port: int) -> tuple[str, int]:
+        """Look up a SIP host; IPv6 addresses are only used when sip.ipv6 is enabled
+        (then the system's address preference decides, usually IPv6 first)."""
+        family = socket.AF_UNSPEC if self.ip6 else socket.AF_INET
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            host, port, family=family, type=socket.SOCK_DGRAM)
+        if not infos:
+            raise OSError(f"cannot resolve {host}")
+        return infos[0][4][0], infos[0][4][1]
 
     def send_bytes(self, data: bytes, addr: tuple[str, int], trace: bool = True) -> None:
         if trace and trace_log.isEnabledFor(logging.DEBUG):
             trace_log.debug(">>> to %s:%d\n%s", *addr, data.decode(errors="replace"))
-        if self.transport is not None:
-            self.transport.sendto(data, addr)
+        transport = self.transport6 if is_ipv6(addr[0]) else self.transport
+        if transport is not None:
+            transport.sendto(data, addr)
+        else:
+            log.debug("not sending to %s:%d: IPv6 is disabled (sip.ipv6)", *addr)
 
     def send(self, msg: SipMessage, addr: tuple[str, int]) -> None:
         self.send_bytes(msg.to_bytes(), addr)
@@ -228,7 +259,7 @@ class Server:
         elif fwd.gateway is None and self.registrations:
             reg = self.registrations[0]
         creds = reg.credentials if reg else None
-        from_uri = reg.aor if reg else f"sip:{self.cfg.contact_user}@{self.ip}"
+        from_uri = reg.aor if reg else f"sip:{self.cfg.contact_user}@{uri_host(self.ip)}"
 
         if target.lower().startswith(("sip:", "sips:")):
             uri = parse_uri(target)
@@ -236,16 +267,14 @@ class Server:
         else:
             if fwd.gateway is not None:
                 host, port = split_hostport(fwd.gateway)
-                domain = fwd.domain or host
+                domain = fwd.domain or uri_host(host)
             elif reg is not None:
                 host, port = split_hostport(reg.cfg.proxy or reg.cfg.registrar)
                 domain = fwd.domain or reg.domain
             else:
                 raise OSError("no [[register]] account or forward.gateway to dial out through")
             ruri = f"sip:{target}@{domain}"
-        infos = await asyncio.get_running_loop().getaddrinfo(
-            host, port, family=socket.AF_INET, type=socket.SOCK_DGRAM)
-        return ruri, (infos[0][4][0], infos[0][4][1]), creds, from_uri
+        return ruri, await self.resolve(host, port), creds, from_uri
 
     def find_credentials(self, realm: str) -> tuple[str, str] | None:
         if not self.registrations:

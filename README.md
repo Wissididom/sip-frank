@@ -164,6 +164,14 @@ You need:
 - `sip.allowed_sources` set to your provider's IP ranges. Open SIP ports are scanned constantly,
   and an open server would happily play the message to every scanner.
 
+**IPv6** is off by default. With `sip.ipv6 = true`, sip-frank also listens on IPv6 (same port,
+same RTP range), answers IPv6 callers with IPv6 addresses, and uses IPv6 for registrars and
+forward targets whose hostname has an IPv6 address (the system's address preference decides,
+normally IPv6 first). IPv4 keeps working alongside it. Some providers offer SIP over IPv6, but
+often on a separate hostname (e.g. easybell's `ipv6.sip.easybell.de`), and support varies, so
+only enable it if your provider supports it. Remember to open the ports in your IPv6 firewall
+too, and add your provider's IPv6 ranges to `allowed_sources`.
+
 **Docker**
 
 ```sh
@@ -184,6 +192,7 @@ They cover routing, the RTP stream, CANCEL, the caller hanging up, late offers, 
 negotiation, the IP allow-list, registration with digest auth, audio served from a local
 HTTP server (download, ETag refresh, outages) and forwarding through a fake provider
 (bridged media, ringing/early media, busy/timeout fallback, CANCEL, proxy auth, redirect).
+IPv6 tests use `::1` and are skipped on machines without IPv6.
 
 ### Layout
 
@@ -197,5 +206,6 @@ HTTP server (download, ETag refresh, outages) and forwarding through a fake prov
 | `sipfrank/rtp.py`     | real-time RTP sender with symmetric-RTP latching      |
 | `sipfrank/audio.py`, `g711.py` | file/URL loading, refresh, resampling, A-law/µ-law encoding |
 | `sipfrank/sipmsg.py`, `sdp.py`, `digest.py` | protocol helpers                |
+| `sipfrank/net.py`     | IPv4 / IPv6 sockets and address formatting            |
 
-Limitations: UDP and IPv4 only, G.711 only (which every SIP provider supports), and no TLS/SRTP.
+Limitations: UDP only (IPv4, optionally IPv6), G.711 only (which every SIP provider supports), and no TLS/SRTP.
