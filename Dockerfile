@@ -7,7 +7,7 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY sipfrank ./sipfrank
-COPY audio ./audio
+COPY audio-examples ./audio
 COPY config.example.toml ./config.toml
 
 USER nobody

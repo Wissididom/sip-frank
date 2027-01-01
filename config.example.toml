@@ -42,7 +42,7 @@ default_country = "+49"
 codecs = ["PCMA", "PCMU"]   # G.711 A-law (Europe) and µ-law
 
 [audio]
-directory = "audio"         # relative to this file
+directory = "audio"         # relative to this file; copy audio-examples/ to audio/ to start
 default = "default.mp3"     # used when no prefix matches (remove to reject such calls with 404)
 
 # Every entry can be a local file name or an http:// / https:// URL, e.g.

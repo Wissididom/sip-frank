@@ -53,9 +53,11 @@ jobs:
             exit 1
           fi
 
-      - name: Check example config and bundled audio
+      - name: Check example config and example audio
         if: matrix.ffmpeg
-        run: python -m sipfrank -c config.example.toml --check
+        run: |
+          cp -r audio-examples audio
+          python -m sipfrank -c config.example.toml --check
 
   lint:
     name: Lint
