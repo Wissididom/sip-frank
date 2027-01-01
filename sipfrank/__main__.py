@@ -70,6 +70,10 @@ def main(argv: list[str] | None = None) -> int:
         log.info("%-7s -> %s", "default", ", ".join(map(source_name, cfg.default_audio)))
     for prefix, target in sorted(cfg.forward.countries.items()):
         log.info("+%-6s => forward to %s (%s)", prefix, target, cfg.forward.mode)
+    if cfg.ivr.enabled:
+        log.info("%-7s -> %s", "menu", ", ".join(map(source_name, cfg.ivr.prompt)))
+        for key, paths in sorted(cfg.ivr.options.items()):
+            log.info("key %-3s -> %s", key, ", ".join(map(source_name, paths)))
     if cfg.default_audio and not any(map(library.available, cfg.default_audio)):
         log.warning("the default audio is unavailable too: calls without other audio are "
                     "rejected (404) until a download succeeds")

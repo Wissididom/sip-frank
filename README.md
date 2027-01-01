@@ -14,6 +14,7 @@ the German message, `+43` the Austrian one, `+41` the Swiss one, and everyone el
 - NAT-friendly: configurable public IP, `rport`, symmetric RTP, keep-alives
 - Longest-prefix routing (`+4930` can override `+49`), several files per prefix picked at random
 - Audio from local files or **http(s) URLs**, re-checked periodically for updates
+- Optional **language menu** (IVR): "for English, press 2"
 - Optional **call forwarding** per country (bridged through your provider, or as a SIP redirect)
 
 ## Quick start
@@ -111,6 +112,33 @@ callers hear the Austrian message, `+41` callers the Swiss one. With one number 
 frankgehtran.de), use `route_by = ["called"]` instead, or `["called", "caller"]` to fall back
 to the caller's country when the dialled number matches no prefix.
 
+## Language menu (IVR)
+
+Instead of relying on the country code alone, callers can choose their language by pressing a key:
+
+```toml
+[ivr]
+enabled = true
+prompt = "menu.mp3"     # "Für Deutsch drücken Sie die 1. For English, press 2."
+timeout = 5             # seconds to wait for a key after the prompt
+repeat = 2              # how often the prompt is played before giving up
+
+[ivr.options]
+"1" = "de.mp3"
+"2" = "default.mp3"
+```
+
+- **Keys** are `0`-`9`, `*` and `#`. Callers can press one while the prompt is still playing. Keys
+  that are not in the menu are ignored.
+- **No key pressed:** the caller hears the audio of their country (or `default`), exactly as
+  without the menu. The same happens if the chosen audio is a URL that is unavailable. If the
+  prompt itself is unavailable, the menu is skipped.
+- The prompt and the options accept files, URLs and lists, like `[audio.countries]`.
+- **Forwarded countries** don't get the menu, not even if the forward fails. Calls that would be
+  rejected because no audio matches are still rejected.
+- **Limitation:** key presses are recognised as RTP telephone events (RFC 4733, what practically
+  every provider uses) and SIP INFO. Keys sent only as audible tones (in-band) are not detected.
+
 ## Forwarding calls instead of playing audio
 
 Callers from some countries can be put through to another number instead, for example the
@@ -192,7 +220,7 @@ python3 -m unittest discover -s tests -t . -v
 ```
 
 The end-to-end tests run a fake phone against the server over real UDP sockets on localhost.
-They cover routing, the RTP stream, CANCEL, the caller hanging up, late offers, codec
+They cover routing, the language menu, the RTP stream, CANCEL, the caller hanging up, late offers, codec
 negotiation, the IP allow-list, registration with digest auth, audio served from a local
 HTTP server (download, ETag refresh, outages) and forwarding through a fake provider
 (bridged media, ringing/early media, busy/timeout fallback, CANCEL, proxy auth, redirect).
@@ -207,6 +235,7 @@ IPv6 tests use `::1` and are skipped on machines without IPv6.
 | `sipfrank/forward.py` | outgoing call leg used to bridge forwarded calls      |
 | `sipfrank/routing.py` | number normalisation and prefix → file mapping        |
 | `sipfrank/register.py`| registration at a provider                            |
+| `sipfrank/dtmf.py`    | key presses (RTP telephone events, SIP INFO)          |
 | `sipfrank/rtp.py`     | real-time RTP sender with symmetric-RTP latching      |
 | `sipfrank/audio.py`, `g711.py` | file/URL loading, refresh, resampling, A-law/µ-law encoding |
 | `sipfrank/sipmsg.py`, `sdp.py`, `digest.py` | protocol helpers                |

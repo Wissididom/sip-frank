@@ -24,6 +24,10 @@ class RtpSession(asyncio.DatagramProtocol):
         self.symmetric = symmetric
         self.latched = False
         self.closed = False
+        # stream state, kept across play() calls so several clips form one continuous stream
+        self._seq = random.getrandbits(16)
+        self._timestamp = random.getrandbits(32)
+        self._ssrc = random.getrandbits(32)
         self.on_packet = None  # callback(bytes) for every received RTP packet (bridging)
 
     @classmethod
@@ -82,9 +86,6 @@ class RtpSession(asyncio.DatagramProtocol):
         if len(payload) % SAMPLES_PER_PACKET:
             payload += bytes([silence]) * (SAMPLES_PER_PACKET - len(payload) % SAMPLES_PER_PACKET)
         count = len(payload) // SAMPLES_PER_PACKET
-        seq = random.getrandbits(16)
-        timestamp = random.getrandbits(32)
-        ssrc = random.getrandbits(32)
 
         loop = asyncio.get_running_loop()
         start = loop.time()
@@ -94,11 +95,13 @@ class RtpSession(asyncio.DatagramProtocol):
                 await asyncio.sleep(delay)
             if self.closed:
                 return
+            marker = 0x80 if i == 0 else 0
+            header = struct.pack("!BBHII", 0x80, marker | payload_type, self._seq,
+                                 self._timestamp, self._ssrc)
+            self._seq = (self._seq + 1) & 0xFFFF
+            self._timestamp = (self._timestamp + SAMPLES_PER_PACKET) & 0xFFFFFFFF
             if self.remote is None or self.transport is None:
                 continue
-            marker = 0x80 if i == 0 else 0
-            header = struct.pack("!BBHII", 0x80, marker | payload_type, (seq + i) & 0xFFFF,
-                                 (timestamp + i * SAMPLES_PER_PACKET) & 0xFFFFFFFF, ssrc)
             chunk = payload[i * SAMPLES_PER_PACKET:(i + 1) * SAMPLES_PER_PACKET]
             self.transport.sendto(header + chunk, self.remote)
         await asyncio.sleep(max(0.0, start + count * PTIME - loop.time()))

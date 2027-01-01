@@ -9,13 +9,14 @@ from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from . import g711
-from .audio import source_name
+from .audio import RATE, Clip, source_name
+from .dtmf import parse_info, parse_rtp_event
 from .forward import OutboundCall
 from .net import is_ipv6, uri_host
 from .register import split_hostport
 from .routing import extract_numbers, normalize_number
 from .rtp import RtpSession
-from .sdp import NAME_TO_PT, build_sdp, choose_codec, parse_sdp
+from .sdp import DTMF_PT, NAME_TO_PT, build_sdp, choose_codec, dtmf_payload_type, parse_sdp
 from .sipmsg import (ALLOW, TIMER_B, SipMessage, SipParseError, new_tag,
                      parse_name_addr, parse_uri)
 
@@ -58,6 +59,11 @@ class Call:
         self._early_media = False
         self.offer = None
         self.codec: tuple[int, str] | None = None
+        self.menu_prompt: Clip | None = None       # set when this call gets the language menu
+        self.menu_key: str | None = None           # the option the caller chose
+        self.menu_chosen = asyncio.Event()
+        self.dtmf_pt: int | None = None            # RTP payload type of key presses
+        self._last_event: int | None = None
         self.sdp_id = random.randint(1, 2**31)
         self.dialog_responses: dict[int, tuple[bytes, asyncio.Event]] = {}
         self.task: asyncio.Task | None = None
@@ -141,6 +147,8 @@ class Call:
                 return
             log.warning("[%s] forward to %s failed (%d %s), playing %s instead", self.log_id,
                         selection.forward, *failure, source_name(selection.audio))
+        else:
+            self._prepare_menu()
         clip = self.server.library.get(selection.audio)
 
         if self.cfg.ring_seconds > 0 and not self._ringing_sent:
@@ -164,17 +172,15 @@ class Call:
                 await self._send_bye()
                 return
 
-        pt, codec = self.codec
-        play = asyncio.create_task(self.rtp.play(clip.payload(codec), pt, g711.SILENCE[codec]))
-        hangup = asyncio.create_task(self.hangup.wait())
+        codec = self.codec[1]
         ack_watch = asyncio.create_task(self._watch_ack())
         try:
-            await asyncio.wait({play, hangup}, return_when=asyncio.FIRST_COMPLETED)
+            if self.menu_prompt is not None:
+                clip = await self._run_menu(self.menu_prompt, codec) or clip
+            if not self.hangup.is_set():
+                await self._play(clip.payload(codec), self.hangup)
         finally:
-            for task in (play, hangup, ack_watch):
-                task.cancel()
-        if play.done() and not play.cancelled() and play.exception():
-            raise play.exception()
+            ack_watch.cancel()
 
         if self.remote_hungup:
             log.info("[%s] caller hung up during playback", self.log_id)
@@ -186,6 +192,73 @@ class Call:
                 log.info("[%s] caller hung up", self.log_id)
                 return
         await self._send_bye()
+
+    async def _play(self, payload: bytes, *stop: asyncio.Event) -> None:
+        """Play payload to its end, or until one of the events is set."""
+        pt, codec = self.codec
+        play = asyncio.create_task(self.rtp.play(payload, pt, g711.SILENCE[codec]))
+        waiters = [asyncio.create_task(event.wait()) for event in stop]
+        try:
+            await asyncio.wait({play, *waiters}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (play, *waiters):
+                task.cancel()
+        if play.done() and not play.cancelled() and play.exception():
+            raise play.exception()
+
+    # ------------------------------------------------------------------ language menu
+    def _pick_clip(self, sources: list[str]) -> Clip | None:
+        choices = [s for s in sources if self.server.library.available(s)]
+        return self.server.library.get(random.choice(choices)) if choices else None
+
+    def _prepare_menu(self) -> None:
+        """Decide (before answering) whether this call gets the menu, and listen for keys."""
+        if not self.cfg.ivr.enabled:
+            return
+        self.menu_prompt = self._pick_clip(self.cfg.ivr.prompt)
+        if self.menu_prompt is None:
+            log.warning("[%s] the menu prompt is unavailable, skipping the menu", self.log_id)
+            return
+        self.dtmf_pt = dtmf_payload_type(self.offer) if self.offer is not None else DTMF_PT
+        self.rtp.on_packet = self._on_rtp
+
+    async def _run_menu(self, prompt: Clip, codec: str) -> Clip | None:
+        """Play the menu until a key is chosen. None = no choice, use the country's audio."""
+        ivr = self.cfg.ivr
+        # waiting = sending silence, which keeps the RTP stream (and NAT bindings) alive
+        payload = prompt.payload(codec) + bytes([g711.SILENCE[codec]]) * round(ivr.timeout * RATE)
+        for _ in range(ivr.repeat):
+            if self.hangup.is_set() or self.menu_chosen.is_set():
+                break
+            await self._play(payload, self.hangup, self.menu_chosen)
+        if self.hangup.is_set():
+            return None
+        if self.menu_key is None:
+            log.info("[%s] no key pressed in the menu, using the country's audio%s", self.log_id,
+                     "" if self.dtmf_pt is not None else " (caller did not offer telephone-event)")
+            return None
+        clip = self._pick_clip(ivr.options[self.menu_key])
+        if clip is None:
+            log.warning("[%s] caller pressed %s, but its audio is unavailable, using the country's audio",
+                        self.log_id, self.menu_key)
+        else:
+            log.info("[%s] caller pressed %s: %s", self.log_id, self.menu_key, source_name(clip.source))
+        return clip
+
+    def _on_rtp(self, data: bytes) -> None:
+        event = parse_rtp_event(data, self.dtmf_pt) if self.dtmf_pt is not None else None
+        if event is not None and event[0] != self._last_event:
+            self._last_event = event[0]
+            self._on_key(event[1])
+
+    def _on_key(self, key: str) -> None:
+        if self.menu_prompt is None or self.menu_chosen.is_set():
+            return
+        if key not in self.cfg.ivr.options:
+            log.info("[%s] ignoring key %s, it is not in the menu", self.log_id, key)
+            return
+        self.menu_key = key
+        self.menu_chosen.set()
 
     # ------------------------------------------------------------------ forwarding
     async def _forward(self, target: str, caller: str) -> tuple[int, str] | None:
@@ -354,7 +427,7 @@ class Call:
     def _local_sdp(self) -> bytes:
         codecs = [self.codec] if self.codec else [(NAME_TO_PT[c], c) for c in self.cfg.codecs]
         ip = self.server.ip6 if self.rtp.ipv6 else self.server.ip
-        return build_sdp(ip, self.rtp.port, codecs, self.sdp_id, self.sdp_id)
+        return build_sdp(ip, self.rtp.port, codecs, self.sdp_id, self.sdp_id, self.dtmf_pt)
 
     def _local_party(self) -> str:
         to = self.invite.get("To", "")
@@ -442,6 +515,8 @@ class Call:
                 answer = parse_sdp(msg.body)
                 if answer is not None:
                     self.codec = choose_codec(answer, self.cfg.codecs)
+                    if self.menu_prompt is not None:
+                        self.dtmf_pt = dtmf_payload_type(answer)
                     if self.rtp is not None:
                         self.rtp.remote = answer.address
         elif cseq in self.dialog_responses:
@@ -495,6 +570,12 @@ class Call:
         self.dialog_responses[cseq] = (data, acked)
         self._spawn(self.server.retransmit(data, addr, acked))
 
+    def on_info(self, msg: SipMessage, addr) -> None:
+        self.server.reply(msg, addr, 200, "OK", to_tag=self.local_tag)
+        key = parse_info(msg.get("Content-Type"), msg.body)
+        if key is not None:
+            self._on_key(key)
+
     def on_update(self, msg: SipMessage, addr) -> None:
         if msg.body and self.rtp is not None:
             if not self._update_remote(msg.body):
@@ -510,6 +591,8 @@ class Call:
         media = parse_sdp(body)
         if media is None or self.codec is None or self.codec[0] not in media.payloads:
             return False
+        if self.menu_prompt is not None:
+            self.dtmf_pt = dtmf_payload_type(media)
         if self.rtp is not None and media.address and not self.rtp.latched:
             self.rtp.remote = media.address
         return True
