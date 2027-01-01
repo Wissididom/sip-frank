@@ -96,6 +96,55 @@ class LibraryTest(HttpServerMixin, unittest.IsolatedAsyncioTestCase):
             self.http.files["/a.mp3"] = mp3.read_bytes()
         self.assertAlmostEqual(AudioLibrary().load(self.base + "/a.mp3").duration, 1.0, delta=0.1)
 
+    def add_hls(self, seconds: float) -> None:
+        """Serve /hls/a.m3u8 with segments listed relative to the playlist."""
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "a.wav"
+            src.write_bytes(wav_bytes(seconds))
+            subprocess.run(["ffmpeg", "-v", "error", "-i", str(src), "-c:a", "aac", "-hls_time", "1",
+                            "-hls_playlist_type", "vod", str(Path(d) / "a.m3u8")], check=True)
+            for path in Path(d).iterdir():
+                if path != src:
+                    self.http.files[f"/hls/{path.name}"] = path.read_bytes()
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    async def test_hls(self):
+        self.add_hls(3.0)
+        self.http.files["/master?id=7"] = (b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=64000\nhls/a.m3u8\n")
+        for path in ("/hls/a.m3u8", "/master?id=7"):
+            with self.subTest(path):
+                self.assertAlmostEqual(AudioLibrary().load(self.base + path).duration, 3.0, delta=0.4)
+        with self.assertRaisesRegex(AudioError, "too long"):
+            AudioLibrary(max_bytes=16000).load(self.base + "/hls/a.m3u8")
+
+        url = self.base + "/hls/a.m3u8"
+        lib = AudioLibrary()
+        lib.preload([url])
+        self.assertEqual(await lib.refresh(), 0)
+        self.add_hls(5.0)
+        self.assertEqual(await lib.refresh(), 1)
+        self.assertAlmostEqual(lib.get(url).duration, 5.0, delta=0.4)
+
+        del self.http.files["/hls/a1.ts"]                              # must not play with a gap
+        with self.assertRaisesRegex(AudioError, "incomplete HLS"):
+            AudioLibrary().load(url)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_hls_cannot_read_local_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            secret = Path(d) / "a.ts"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
+                            "-c:a", "aac", str(secret)], check=True)
+            self.http.files["/evil.m3u8"] = (f"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n"
+                                             f"file://{secret}\n#EXT-X-ENDLIST\n").encode()
+            with self.assertRaises(AudioError):
+                AudioLibrary().load(self.base + "/evil.m3u8")
+
+    def test_live_hls_is_rejected(self):
+        self.http.files["/live.m3u8"] = b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n"
+        with self.assertRaisesRegex(AudioError, "live HLS"):
+            AudioLibrary().load(self.base + "/live.m3u8")
+
     def test_errors(self):
         with self.assertRaisesRegex(AudioError, "HTTP 404"):
             AudioLibrary().load(self.base + "/missing.mp3")

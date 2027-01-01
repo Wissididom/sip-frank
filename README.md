@@ -70,6 +70,10 @@ refresh_interval = 3600     # check URLs for updates every hour (0 = only at sta
   `If-Modified-Since`, so an unchanged file costs a `304`. A new upload is used for the next call
   without a restart. If a refresh fails, the last good copy keeps playing and a warning is logged.
 - Format detection goes by content, not file name, so URLs like `…/download?id=7` work.
+- **HLS playlists** (`.m3u8`, e.g. from PeerTube) work too: ffmpeg fetches the segments and only
+  the audio is kept. Live streams are rejected because they never end. Updates are detected by a
+  changed playlist. The whole stream may take up to 4 × `http_timeout`, and `max_download_mb`
+  limits the decoded audio (20 MB is about 20 minutes).
 - `http_timeout` (default 15 s) and `max_download_mb` (default 20) protect against slow or huge
   responses.
 
