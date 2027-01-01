@@ -26,6 +26,7 @@ log = logging.getLogger("sipfrank")
 RATE = 8000
 DEFAULT_TIMEOUT = 15.0
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024
+HLS_TIMEOUT_FACTOR = 4  # an HLS stream is many requests, so allow more than one timeout in total
 RETRY_INTERVAL = 60.0  # seconds between download attempts for unavailable URLs
 
 
@@ -85,22 +86,52 @@ def _read_wav(fileobj, label: str) -> tuple[array, int]:
     return samples, rate
 
 
-def _read_ffmpeg(path: Path, label: str) -> array:
+def _run_ffmpeg(input_args: list[str], label: str, *, timeout: float | None = None,
+                max_bytes: int | None = None, loglevel: str = "error") -> array:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise AudioError(f"{label}: decoding this format needs ffmpeg; install it "
                          f"(e.g. apt install ffmpeg / pacman -S ffmpeg) or use a PCM .wav")
-    proc = subprocess.run(
-        [ffmpeg, "-nostdin", "-v", "error", "-i", str(path), "-f", "s16le",
-         "-acodec", "pcm_s16le", "-ac", "1", "-ar", str(RATE), "-"],
-        capture_output=True, check=False)
+    limit = ["-fs", str(max_bytes + 1)] if max_bytes else []
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-nostdin", "-v", loglevel, *input_args, "-vn", "-f", "s16le",
+             "-acodec", "pcm_s16le", "-ac", "1", "-ar", str(RATE), *limit, "-"],
+            capture_output=True, check=False, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise AudioError(f"{label}: ffmpeg did not finish within {timeout:g} s") from None
     if proc.returncode != 0:
         raise AudioError(f"{label}: ffmpeg failed: {proc.stderr.decode(errors='replace').strip()}")
+    if b"failed too many times, skipping" in proc.stderr:  # ffmpeg still exits with 0
+        raise AudioError(f"{label}: incomplete HLS stream: {proc.stderr.decode(errors='replace').strip()}")
+    if max_bytes and len(proc.stdout) > max_bytes:
+        raise AudioError(f"{label}: audio too long (limit {max_bytes} bytes decoded)")
     samples = array("h")
     samples.frombytes(proc.stdout[: len(proc.stdout) // 2 * 2])
     if sys.byteorder == "big":
         samples.byteswap()
     return samples
+
+
+def _read_ffmpeg(path: Path, label: str) -> array:
+    return _run_ffmpeg(["-i", str(path)], label)
+
+
+def _is_hls(data: bytes) -> bool:
+    return data.removeprefix(b"\xef\xbb\xbf").startswith(b"#EXTM3U")
+
+
+def _read_hls(playlist: bytes, url: str, timeout: float, max_bytes: int) -> array:
+    """Decode an HLS stream. ffmpeg gets the URL, not the downloaded playlist, because the
+    segments are usually listed relative to it."""
+    if b"#EXTINF" in playlist and b"#EXT-X-ENDLIST" not in playlist:
+        raise AudioError(f"{url}: live HLS streams are not supported (playlist has no end)")
+    return _run_ffmpeg(
+        # the whitelist keeps a remote playlist from pulling in local files
+        ["-protocol_whitelist", "http,https,tcp,tls,crypto", "-rw_timeout", str(int(timeout * 1e6)),
+         "-user_agent", f"sip-frank/{__version__}", "-f", "hls", "-i", url],
+        # skipped segments are only reported as warnings
+        url, timeout=timeout * HLS_TIMEOUT_FACTOR, max_bytes=max_bytes, loglevel="warning")
 
 
 def _resample(samples: array, src_rate: int) -> array:
@@ -222,10 +253,15 @@ class AudioLibrary:
     def available(self, source: str) -> bool:
         return source in self._clips
 
+    def _decode(self, data: bytes, url: str) -> array:
+        if _is_hls(data):
+            return _read_hls(data, url, self.timeout, self.max_bytes)
+        return _decode_bytes(data, url)
+
     def load(self, source: str) -> Clip:
         if is_url(source):
             dl = fetch(source, timeout=self.timeout, max_bytes=self.max_bytes)
-            return _make_clip(source, _decode_bytes(dl.data, source),
+            return _make_clip(source, self._decode(dl.data, source),
                               etag=dl.etag, last_modified=dl.last_modified)
         path = Path(source)
         if not path.is_file():
@@ -279,7 +315,7 @@ class AudioLibrary:
                    timeout=self.timeout, max_bytes=self.max_bytes)
         if dl is None:
             return None
-        new = _make_clip(source, _decode_bytes(dl.data, source),
+        new = _make_clip(source, self._decode(dl.data, source),
                          etag=dl.etag, last_modified=dl.last_modified)
         if new.payloads == old.payloads:  # server without ETag/Last-Modified support
             old.etag, old.last_modified = new.etag, new.last_modified
