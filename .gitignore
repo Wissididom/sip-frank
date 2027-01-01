@@ -5,3 +5,6 @@ dist/
 .venv/
 # local config contains SIP credentials
 config.toml
+# local announcements; start from audio-examples/
+/audio/*
+!/audio/.gitkeep
