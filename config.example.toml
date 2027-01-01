@@ -66,6 +66,19 @@ max_download_mb = 20        # refuse larger files
 # "+44" = "uk.mp3"
 # "+1"  = ["us-1.mp3", "https://example.com/us-2.wav"]   # formats and sources can be mixed
 
+# Optional: a voice menu (IVR) that lets callers choose their language by pressing a key.
+# Callers who press nothing hear the audio of their country, as without the menu.
+[ivr]
+enabled = false
+prompt = "menu.mp3"         # the announcement, e.g. "Für Deutsch ... die 1. For English, press 2."
+timeout = 5                 # seconds to wait for a key after the prompt
+repeat = 2                  # how often the prompt is played before giving up
+
+# Key (0-9, *, #) -> file, URL or list of them, same rules as in [audio.countries].
+[ivr.options]
+"1" = "de.mp3"              # German
+"2" = "default.mp3"         # English
+
 # Optional: forward callers from some countries to another number instead of playing audio.
 # Uses the same prefixes and route_by as the audio. If both match, the longer prefix wins
 # (forward wins a tie). If the forward fails (busy, no answer within ring_timeout, error),

@@ -345,7 +345,7 @@ class Server:
         elif method == "UPDATE" and call is not None:
             call.on_update(msg, addr)
         elif method == "INFO" and call is not None:
-            self.reply(msg, addr, 200, "OK", to_tag=call.local_tag)
+            call.on_info(msg, addr)
         elif method in ("UPDATE", "INFO"):
             self.reply(msg, addr, 481, "Call/Transaction Does Not Exist")
         else:

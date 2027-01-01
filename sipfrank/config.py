@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import ipaddress
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
 from .audio import is_url
+from .dtmf import KEYS
 from .routing import normalize_number, normalize_prefix
 
 CODECS = ("PCMA", "PCMU")
@@ -47,6 +49,15 @@ class ForwardConfig:
 
 
 @dataclass
+class IvrConfig:
+    enabled: bool = False
+    prompt: list[str] = field(default_factory=list)              # the menu announcement
+    options: dict[str, list[str]] = field(default_factory=dict)  # key -> audio sources
+    timeout: float = 5.0            # seconds to wait for a key after the prompt
+    repeat: int = 2                 # how often the prompt is played in total
+
+
+@dataclass
 class Config:
     listen: str = "0.0.0.0"
     port: int = 5060
@@ -74,11 +85,14 @@ class Config:
     max_download_mb: float = 20.0
     registrations: list[RegisterConfig] = field(default_factory=list)
     forward: ForwardConfig = field(default_factory=ForwardConfig)
+    ivr: IvrConfig = field(default_factory=IvrConfig)
 
     def all_audio_files(self) -> set[str]:
         files = set(self.default_audio)
         for paths in self.country_audio.values():
             files.update(paths)
+        if self.ivr.enabled:
+            files.update(self.ivr.prompt, *self.ivr.options.values())
         return files
 
 
@@ -196,6 +210,8 @@ def parse_config(data: dict, base_dir: Path) -> Config:
     if not cfg.default_audio and not cfg.country_audio:
         raise ConfigError("no audio configured: set audio.default and/or audio.countries")
 
+    cfg.ivr = _parse_ivr(data.get("ivr", {}), files)
+
     regs = data.get("register", [])
     if isinstance(regs, dict):
         regs = [regs]
@@ -210,6 +226,24 @@ def parse_config(data: dict, base_dir: Path) -> Config:
             contact_user=reg.get("contact_user") or None))
     cfg.forward = _parse_forward(data.get("forward", {}), cfg)
     return cfg
+
+
+def _parse_ivr(section: dict, files: Callable[[str, object], list[str]]) -> IvrConfig:
+    ivr = IvrConfig()
+    ivr.enabled = _get(section, "enabled", bool, ivr.enabled)
+    ivr.timeout = _get(section, "timeout", float, ivr.timeout)
+    ivr.repeat = _get(section, "repeat", int, ivr.repeat)
+    if not 0 < ivr.timeout <= 60 or not 1 <= ivr.repeat <= 10:
+        raise ConfigError("ivr.timeout must be > 0 and <= 60, ivr.repeat 1 to 10")
+    if "prompt" in section:
+        ivr.prompt = files("ivr.prompt", section["prompt"])
+    for key, value in _get(section, "options", dict, {}).items():
+        if len(key) != 1 or key not in KEYS:
+            raise ConfigError(f"ivr.options: invalid key {key!r} (use one of 0-9, *, #)")
+        ivr.options[key] = files(f"ivr.options.{key}", value)
+    if ivr.enabled and not (ivr.prompt and ivr.options):
+        raise ConfigError("ivr.enabled needs ivr.prompt and at least one entry in ivr.options")
+    return ivr
 
 
 def _parse_forward(section: dict, cfg: Config) -> ForwardConfig:
