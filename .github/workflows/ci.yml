@@ -56,7 +56,7 @@ jobs:
       - name: Check example config and example audio
         if: matrix.ffmpeg
         run: |
-          cp -r audio-examples audio
+          cp audio-examples/* audio/
           python -m sipfrank -c config.example.toml --check
 
   lint:
@@ -97,6 +97,9 @@ jobs:
         if: env.PUBLISH == 'true'
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Put example audio into the image
+        run: cp audio-examples/* audio/
 
       - name: Build image for smoke test
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0

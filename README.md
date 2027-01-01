@@ -21,7 +21,7 @@ the German message, `+43` the Austrian one, `+41` the Swiss one, and everyone el
 
 ```sh
 cp config.example.toml config.toml
-cp -r audio-examples audio
+cp audio-examples/* audio/
 python3 -m sipfrank -c config.toml          # add --sip-trace to see every SIP message
 ```
 
@@ -210,7 +210,7 @@ too, and add your provider's IPv6 ranges to `allowed_sources`.
 
 ```sh
 cp config.example.toml config.toml   # edit
-cp -r audio-examples audio           # your announcements, mounted into the container
+cp audio-examples/* audio/           # or your own recordings; mounted into the container
 docker compose up -d --build
 ```
 
